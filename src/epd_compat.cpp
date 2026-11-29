@@ -783,6 +783,14 @@ bool epdc_scan_enable(bool on) {
 
 bool epdc_scan_enabled() { return g_scanOn; }
 
+bool epdc_row_skip(bool on) {
+    if (!g_painter) return false;
+    g_painter->setSkipFloatRows(on);
+    return true;
+}
+
+bool epdc_row_skip_enabled() { return g_painter && g_painter->skipFloatRows(); }
+
 bool epdc_scan_tune(int drivePasses, int prime) {
     return g_scan && g_scan->tune(drivePasses, prime);
 }

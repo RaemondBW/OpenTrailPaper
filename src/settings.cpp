@@ -33,6 +33,7 @@ int autoPause = 10;
 int wheelMm = wheel_speed::kDefaultCircMm;   // wheel speed sensor circumference
 bool wkPauseStep = false;
 bool panelScanOn = false;   // paint through epd_scan.cpp, not the driver's path
+bool epdSkipOn = false;     // skip float rows in the driver's passes
 // Per kind, a ';'-separated list of paired addresses, most recent first (max
 // SENSOR_MAX_PAIRED). Stored under the same NVS key as the old single address,
 // which parses as a one-entry list — no migration.
@@ -92,6 +93,7 @@ void begin() {
     autoPause = prefs.getInt("apause", 10);
     wkPauseStep = prefs.getBool("wkpstep", false);
     panelScanOn = prefs.getBool("pscan", false);
+    epdSkipOn = prefs.getBool("epdskip", false);
     for (int k = 0; k < ble_sensors::KIND_COUNT; ++k) {
         prefs.getString(KEYS[k], addrs[k], sizeof(addrs[k]));
         prefs.getString(NAME_KEYS[k], names[k], sizeof(names[k]));
@@ -139,6 +141,12 @@ bool panelScan() { return panelScanOn; }
 void setPanelScan(bool on) {
     panelScanOn = on;
     prefs.putBool("pscan", on);
+}
+
+bool epdSkip() { return epdSkipOn; }
+void setEpdSkip(bool on) {
+    epdSkipOn = on;
+    prefs.putBool("epdskip", on);
 }
 
 bool workoutPauseEachBlock() { return wkPauseStep; }

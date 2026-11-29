@@ -65,6 +65,13 @@ void epdc_paint_wait();
 // no tables for it or the memory is not there. No-ops on the epdiy backend.
 bool epdc_scan_enable(bool on);
 bool epdc_scan_enabled();
+
+// Step past the panel rows a pass has nothing to drive, with a short gate pulse, rather
+// than clocking floats into them, which scans still pixels on every pass. The pass is
+// padded to its full length, so doses are unchanged. From the next pass; no-op on the
+// epdiy backend. See tools/epd_row_skip_patch.py.
+bool epdc_row_skip(bool on);
+bool epdc_row_skip_enabled();
 bool epdc_scan_tune(int drivePasses, int prime);
 void epdc_scan_report();
 

@@ -65,6 +65,9 @@ jobs:
       - name: Verify shipping battery configuration
         run: python3 tools/power_test/check_shipping_config.py
 
+      - name: Check the display row skip patch
+        run: python3 tools/test_epd_row_skip.py
+
       # Two channels come out of main. A push that bumps FIRMWARE_VERSION (no
       # release of that version yet) is a stable release, and the nightly moves
       # to the same build. Any other push is a nightly only, built with the
