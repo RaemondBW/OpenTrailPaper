@@ -2184,6 +2184,13 @@ uint32_t    bootMs[16];
 char        bootPending[28] = "";
 int         bootCount = 0;
 bool        bootScreenLive = false;
+// The boot painter task (bootPainterTask) and what setup() uses to talk to it.
+SemaphoreHandle_t bootMutex = nullptr;
+SemaphoreHandle_t bootPainterDone = nullptr;
+TaskHandle_t      bootPainter = nullptr;
+volatile bool     bootPainterQuit = false;
+void bootPainterStart();
+void bootPainterStop();
 }
 
 // Panel-only bring-up, split out of begin() so setup() can show progress while
@@ -2253,21 +2260,21 @@ bool beginPanel() {
         MAX_ROUTE_SCREEN_PTS * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
 
     EPDC_STEP("buffers");
+    bootPainterStart();
     bootScreenLive = true;
     bootStatus("Display", true);
     return true;
 }
 
 namespace {
-// Repaint the boot screen from the current step table. Safe before beginPanel()
-// (no framebuffer yet) and after the dashboard takes over (bootScreenLive).
-void bootRepaint() {
-    if (!bootScreenLive) return;
+// Render and paint one boot frame from a snapshot of the step table. Runs on
+// the boot painter task, or inline when that task could not be created.
+void bootPaintFrame(const char* const* lines, const int8_t* state,
+                    const char (*detail)[28], const uint32_t* ms, int count) {
     uint8_t* fb = epdc_framebuffer();
     if (!fb) return;
     EPDC_STEP("bootRepaint: render");
-    ui_render_boot_screen(FIRMWARE_VERSION, bootLines, bootState, bootDetail,
-                          bootMs, bootCount, fb);
+    ui_render_boot_screen(FIRMWARE_VERSION, lines, state, detail, ms, count, fb);
     EPDC_STEP("bootRepaint: paint");
     epdc_paint();
     EPDC_STEP("bootRepaint: wait");
@@ -2295,6 +2302,83 @@ void bootRepaint() {
     EPDC_STEP("bootRepaint: done");
 }
 
+// The boot screen is drawn by its own task, so setup() never waits on the panel.
+//
+// Each frame costs ~400 ms (render, then the paint wait above), and with two
+// frames per subsystem that was over five seconds of every boot spent with
+// setup() blocked on the glass, more than the subsystems themselves took to
+// start. Now setup() only edits the step table and pokes this task, which
+// repaints whenever the panel is free, always from the latest table. Steps that
+// finish while a frame is being driven land together in the next one.
+//
+// The rule in bootPaintFrame() still holds: only this task paints during boot,
+// one frame at a time, each waited out. bootPainterStop() waits for the frame
+// in flight before the dashboard takes over the panel.
+void bootPainterTask(void*) {
+    // Snapshot buffers, so setup() can keep appending while a frame renders.
+    static const char* lines[16];
+    static int8_t state[16];
+    static char detail[16][28];
+    static uint32_t ms[16];
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (bootPainterQuit) break;
+        xSemaphoreTake(bootMutex, portMAX_DELAY);
+        const int count = bootCount;
+        memcpy(lines, bootLines, sizeof(lines));
+        memcpy(state, bootState, sizeof(state));
+        memcpy(detail, bootDetail, sizeof(detail));
+        memcpy(ms, bootMs, sizeof(ms));
+        xSemaphoreGive(bootMutex);
+        bootPaintFrame(lines, state, detail, ms, count);
+        if (bootPainterQuit) break;
+    }
+    xSemaphoreGive(bootPainterDone);
+    vTaskDelete(nullptr);
+}
+
+void bootPainterStart() {
+    bootMutex = xSemaphoreCreateMutex();
+    bootPainterDone = xSemaphoreCreateBinary();
+    // Core 0: setup() runs on core 1, and nothing else is scheduled on core 0
+    // until the tasks are created at the end of setup(), after the handover.
+    if (!bootMutex || !bootPainterDone ||
+        xTaskCreatePinnedToCore(bootPainterTask, "bootpaint", 6144, nullptr, 1,
+                                &bootPainter, 0) != pdPASS) {
+        bootPainter = nullptr;   // bootRepaint() falls back to painting inline
+        diag::log("boot: painter task not created, painting inline");
+    }
+}
+
+// Stop the painter, after the frame it is driving (if any) has finished.
+// Bounded: epdc_paint_wait() gives up after 6 s.
+void bootPainterStop() {
+    if (!bootPainter) return;
+    bootPainterQuit = true;
+    xTaskNotifyGive(bootPainter);
+    xSemaphoreTake(bootPainterDone, portMAX_DELAY);
+    bootPainter = nullptr;
+}
+
+// Ask for the boot screen to be repainted from the current step table. Safe
+// before beginPanel() (no framebuffer yet) and after the dashboard takes over
+// (bootScreenLive).
+void bootRepaint() {
+    if (!bootScreenLive) return;
+    if (bootPainter) {
+        xTaskNotifyGive(bootPainter);
+        return;
+    }
+    bootPaintFrame(bootLines, bootState, bootDetail, bootMs, bootCount);
+}
+
+// Guards the step table while setup() appends to it and the painter copies it.
+// A no-op before the painter exists.
+struct BootTableLock {
+    BootTableLock() { if (bootMutex) xSemaphoreTake(bootMutex, portMAX_DELAY); }
+    ~BootTableLock() { if (bootMutex) xSemaphoreGive(bootMutex); }
+};
+
 // Index of `step` in the table, or -1. Compared by pointer first since every
 // caller passes the same string literal, with a strcmp fallback.
 int bootFind(const char* step) {
@@ -2310,12 +2394,15 @@ int bootFind(const char* step) {
 // freeze. Pair every bootStep() with a bootStatus() carrying the same literal.
 void bootStep(const char* step) {
     if (!bootScreenLive) return;
-    if (bootCount >= (int)(sizeof(bootLines) / sizeof(*bootLines))) return;
-    bootLines[bootCount] = step;
-    bootState[bootCount] = BOOT_PENDING;
-    bootDetail[bootCount][0] = 0;
-    bootMs[bootCount] = millis();
-    ++bootCount;
+    {
+        BootTableLock lock;
+        if (bootCount >= (int)(sizeof(bootLines) / sizeof(*bootLines))) return;
+        bootLines[bootCount] = step;
+        bootState[bootCount] = BOOT_PENDING;
+        bootDetail[bootCount][0] = 0;
+        bootMs[bootCount] = millis();
+        ++bootCount;
+    }
     bootRepaint();
 }
 
@@ -2328,13 +2415,17 @@ void bootStatus(const char* step, bool ok) {
     // printed is not a log — you cannot tell what the device knew and when. The
     // announce line stays as it was; the result gets its own line, carrying
     // whatever detail was staged for it.
-    if (bootCount >= (int)(sizeof(bootLines) / sizeof(*bootLines))) return;
-    const int i = bootCount++;
-    bootLines[i] = step;
-    bootState[i] = ok ? BOOT_OK : BOOT_FAIL;
-    bootMs[i] = millis();
-    snprintf(bootDetail[i], sizeof(bootDetail[i]), "%s", bootPending);
-    bootPending[0] = 0;
+    {
+        BootTableLock lock;
+        if (bootCount >= (int)(sizeof(bootLines) / sizeof(*bootLines))) return;
+        const int i = bootCount;
+        bootLines[i] = step;
+        bootState[i] = ok ? BOOT_OK : BOOT_FAIL;
+        bootMs[i] = millis();
+        snprintf(bootDetail[i], sizeof(bootDetail[i]), "%s", bootPending);
+        bootPending[0] = 0;
+        ++bootCount;
+    }
     bootRepaint();
     // Put the boot log on the CARD, step by step, as soon as there is a card to
     // put it on.
@@ -2394,6 +2485,10 @@ bool begin() {
     // Hand the panel over to the dashboard: further bootStatus() calls no-op,
     // and the task's first refresh() paints the real UI over the boot screen.
     bootScreenLive = false;
+    // Let the boot painter finish the frame it is driving before anything else
+    // touches the panel. Steps still queued are dropped: the dashboard's first
+    // frame is about to cover them anyway.
+    bootPainterStop();
     // The boot screen has sat there for seconds, in greys, and shows through a scrub.
     // A boot already flashes, so one more costs nothing.
     if (epdc_scan_enabled()) epdc_clear();
