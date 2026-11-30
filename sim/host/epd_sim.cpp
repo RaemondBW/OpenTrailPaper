@@ -50,6 +50,8 @@ void epdc_clear_dirty(int) { ++g_scrubs; }
 // there are no waveforms for it to change.
 bool epdc_scan_enable(bool) { return false; }
 bool epdc_scan_enabled() { return false; }
+bool epdc_row_skip(bool) { return false; }
+bool epdc_row_skip_enabled() { return false; }
 bool epdc_scan_tune(int, int) { return false; }
 void epdc_scan_report() {}
 void epdc_clear_rects(const EpdRect*, int) {}
