@@ -2201,6 +2201,7 @@ bool beginPanel() {
     EPDC_STEP("panel up");
 
     if (settings::panelScan()) epdc_scan_enable(true);
+    if (settings::epdSkip()) epdc_row_skip(true);
 
     // Backlight — level set in Settings, applied here at boot.
     pinMode(BOARD_BL_EN, OUTPUT);
@@ -3025,6 +3026,17 @@ static void runConsoleLine(char* line) {
         }
         Serial.printf("[panelscan] %s\n", epdc_scan_enabled() ? "on" : "off");
         epdc_scan_report();
+    } else if (!strcasecmp(cmd, "epdskip")) {
+        if (arg) {
+            if (strtok(nullptr, " \t") ||
+                (strcasecmp(arg, "on") && strcasecmp(arg, "off"))) {
+                Serial.println("[cmd] epdskip [on|off]");
+                return;
+            }
+            const bool on = !strcasecmp(arg, "on");
+            if (epdc_row_skip(on)) settings::setEpdSkip(on);
+        }
+        Serial.printf("[epdskip] %s\n", epdc_row_skip_enabled() ? "on" : "off");
     } else if (!strcasecmp(cmd, "autosleep")) {
         if (arg) {
             if (strtok(nullptr, " \t") ||

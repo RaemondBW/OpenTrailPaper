@@ -14,6 +14,9 @@ int ftpWatts();
 // Structured workout: hold at every block boundary until resumed.
 bool panelScan();
 void setPanelScan(bool on);
+// Step past panel rows with nothing to drive (tools/epd_row_skip_patch.py).
+bool epdSkip();
+void setEpdSkip(bool on);
 bool workoutPauseEachBlock();
 void setWorkoutPauseEachBlock(bool on);
 void setFtpWatts(int w);
