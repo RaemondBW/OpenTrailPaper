@@ -66,6 +66,8 @@ void epdc_paint() {
 void epdc_paint_wait() {}
 
 bool epdc_scan_enable(bool) { return false; }
+bool epdc_row_skip(bool) { return false; }
+bool epdc_row_skip_enabled() { return false; }
 bool epdc_scan_enabled() { return false; }
 bool epdc_scan_tune(int, int) { return false; }
 void epdc_scan_report() {}
