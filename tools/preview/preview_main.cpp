@@ -662,7 +662,7 @@ int main(int argc, char** argv) {
     snprintf(menu.routeLine, sizeof(menu.routeLine), "coastal.gpx · 26.4 km left");
     clearWhite(fb.data());
     ui_render_menu(menu, fb.data());
-    ui::statusBar(s, fb.data(), "MENU");
+    ui::statusBar(s, fb.data());
     emit("menu.png");
 
     // No card: Start Ride says why it won't record, History and the footer
@@ -674,7 +674,7 @@ int main(int argc, char** argv) {
         ns.sdCard = SD_CARD_NONE;
         clearWhite(fb.data());
         ui_render_menu(nm, fb.data());
-        ui::statusBar(ns, fb.data(), "MENU");
+        ui::statusBar(ns, fb.data());
         emit("menu_no_sd.png");
     }
 
@@ -683,7 +683,7 @@ int main(int argc, char** argv) {
     menu.recording = true;
     clearWhite(fb.data());
     ui_render_menu(menu, fb.data());
-    ui::statusBar(s, fb.data(), "MENU");
+    ui::statusBar(s, fb.data());
     emit("menu_recording.png");
 
     // PAIRED DEVICES (was SENSORS): the phone first, then sensor candidates.
@@ -709,7 +709,7 @@ int main(int argc, char** argv) {
     // ui_render_list does NOT draw the title it is handed — the header is the
     // status bar, which ui_dashboard draws over every list screen. Leaving it
     // out here is why these screens looked headerless on the site.
-    ui::statusBar(s, fb.data(), "PAIRED DEVICES");
+    ui::statusBar(s, fb.data());
     emit("sensors.png");
 
     // Routes list
@@ -729,7 +729,7 @@ int main(int argc, char** argv) {
                    "put .gpx files in /routes on the SD card", fb.data(), false,
                    true);
     ui_render_pager(0, 3, 3, "REFRESH", fb.data());
-    ui::statusBar(s, fb.data(), "NAVIGATE");
+    ui::statusBar(s, fb.data());
     emit("routes.png");
 
     // Navigate and Ride History page five rows at a time, the same pager
@@ -748,7 +748,7 @@ int main(int argc, char** argv) {
             ui_render_list(title, rows, count, footer, fb.data(), false, true);
             ui_render_pager(pg * kMenuRowCount, count, total, "REFRESH",
                             fb.data());
-            ui::statusBar(s, fb.data(), title);
+            ui::statusBar(s, fb.data());
             emit(file);
         };
 
@@ -802,18 +802,18 @@ int main(int argc, char** argv) {
     SettingsInfo si{true, 250, -420, 2, true, true, true};
     clearWhite(fb.data());
     ui_render_settings(si, fb.data());
-    ui::statusBar(s, fb.data(), "SETTINGS");
+    ui::statusBar(s, fb.data());
     emit("settings.png");
 
     // MAP LAYERS (from the layers button on the map): everything on, and a
     // rider who keeps water + repair only.
     clearWhite(fb.data());
     ui_render_map_layers(MAP_LAYERS_ALL, fb.data());
-    ui::statusBar(s, fb.data(), "MAP LAYERS");
+    ui::statusBar(s, fb.data());
     emit("map_layers.png");
     clearWhite(fb.data());
     ui_render_map_layers(MAP_LAYER_WATER | MAP_LAYER_REPAIR, fb.data());
-    ui::statusBar(s, fb.data(), "MAP LAYERS");
+    ui::statusBar(s, fb.data());
     emit("map_layers_some_off.png");
 
     // Fixed pairing: the phone row on PAIRED DEVICES, paired and not, the
@@ -840,7 +840,7 @@ int main(int argc, char** argv) {
             clearWhite(fb.data());
             ui_render_list("PAIRED DEVICES", rows, 3,
                            "tap a sensor to pair it · scanning...", fb.data());
-            ui::statusBar(s, fb.data(), "PAIRED DEVICES");
+            ui::statusBar(s, fb.data());
         };
         pairedPage(true);
         emit("paired_devices.png");
@@ -862,13 +862,13 @@ int main(int argc, char** argv) {
         snprintf(mp.phoneName, sizeof(mp.phoneName), "Raemond's iPhone");
         clearWhite(fb.data());
         ui_render_menu(mp, fb.data());
-        ui::statusBar(s, fb.data(), "MENU");
+        ui::statusBar(s, fb.data());
         emit("menu_paired.png");
 
         mp.phonePaired = false;
         clearWhite(fb.data());
         ui_render_menu(mp, fb.data());
-        ui::statusBar(s, fb.data(), "MENU");
+        ui::statusBar(s, fb.data());
         emit("menu_unpaired.png");
     }
 
@@ -888,7 +888,7 @@ int main(int argc, char** argv) {
     g.second = 12;
     clearWhite(fb.data());
     ui_render_gps_debug(g, fb.data());
-    ui::statusBar(s, fb.data(), "GPS DEBUG");
+    ui::statusBar(s, fb.data());
     emit("gpsdebug.png");
 
     // Directions list: every row leads with a drawn maneuver arrow.
@@ -904,7 +904,7 @@ int main(int argc, char** argv) {
         snprintf(dirs[3].subtitle, sizeof(dirs[3].subtitle), "in 80 m");
         clearWhite(fb.data());
         ui_render_list("DIRECTIONS", dirs, 4, "4 turns", fb.data(), true);
-        ui::statusBar(s, fb.data(), "DIRECTIONS");
+        ui::statusBar(s, fb.data());
         emit("directions.png");
     }
 
