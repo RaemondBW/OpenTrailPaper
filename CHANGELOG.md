@@ -5,6 +5,18 @@ released version into the GitHub release body (see .github/workflows/build.yml),
 and the app shows it under Settings → Firmware when an update is available —
 so write for the rider, newest version first, one `## vX.YY` heading each.
 
+## v1.24
+
+- The device starts much faster. The boot screen no longer waits for the
+  panel after every step, so the dashboard is up about 3.5 seconds sooner
+  (around 7 s instead of 11 s on a T5S3).
+- With many rides on the card, the dashboard no longer sits behind the
+  boot screen while old rides are checked. A ride already found to be
+  complete is skipped on later boots, so on a card with 84 rides this
+  went from about 14 seconds to almost nothing.
+- Checking the SD card for maps, folders and files is quicker, which
+  also shortens the boot.
+
 ## v1.23
 
 - Riders on your private mesh channels show on the map. When someone in
