@@ -131,7 +131,7 @@ bool saveSD(const crash_record::Record& record) {
     bool ok=false;
     sdLock();
     if(ride_recorder::sdMounted() && !usb_storage::hostActive()){
-        if(SD.exists(path))ok=fileMatches(path,record); // interrupted NVS acknowledgement: idempotent
+        if(sdExists(path))ok=fileMatches(path,record); // interrupted NVS acknowledgement: idempotent
         else {
             SD.mkdir("/logs");
             // Retry a partial temporary file without replacing a completed report.

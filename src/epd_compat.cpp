@@ -145,9 +145,48 @@ void epd_draw_line(int x0, int y0, int x1, int y1, uint8_t color, uint8_t* fb) {
     }
 }
 
+// Fills a run of native rows directly instead of going through epd_draw_pixel.
+// The per-pixel path costs a rotation and a read-modify-write for every pixel,
+// and in the portrait rotation the UI uses, each drawn row is a native COLUMN,
+// so consecutive writes land 480 bytes apart in PSRAM. Clearing the screen that
+// way took most of the boot screen's ~215 ms render. A rect maps to a rect under
+// every rotation, so clip it once, rotate two corners and memset whole bytes,
+// with a nibble write at each odd end. The pixels written are exactly the ones
+// the per-pixel loop wrote: it dropped whatever rotateToNative() rejected, and
+// clipping to the rotated bounds rejects the same pixels.
 void epd_fill_rect(EpdRect rect, uint8_t color, uint8_t* fb) {
-    for (int y = 0; y < rect.height; ++y)
-        epd_draw_hline(rect.x, rect.y + y, rect.width, color, fb);
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const int W = epd_rotated_display_width(), H = epd_rotated_display_height();
+    // 64-bit ends, so a rect reaching past INT_MAX clips instead of wrapping.
+    const long long x0 = rect.x < 0 ? 0 : rect.x;
+    const long long y0 = rect.y < 0 ? 0 : rect.y;
+    long long x1 = (long long)rect.x + rect.width;
+    long long y1 = (long long)rect.y + rect.height;
+    if (x1 > W) x1 = W;
+    if (y1 > H) y1 = H;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    int ax, ay, bx, by;
+    rotateToNative((int)x0, (int)y0, ax, ay);
+    rotateToNative((int)x1 - 1, (int)y1 - 1, bx, by);
+    const int nx0 = ax < bx ? ax : bx, nx1 = ax < bx ? bx : ax;   // inclusive
+    const int ny0 = ay < by ? ay : by, ny1 = ay < by ? by : ay;
+
+    const uint8_t lo = color >> 4, hi = color & 0xF0;   // as putNative() writes
+    const uint8_t full = hi | lo;
+    for (int ny = ny0; ny <= ny1; ++ny) {
+        uint8_t* row = &fb[(size_t)ny * kBytesPerRow];
+        int nx = nx0;
+        if (nx & 1) {                                    // odd start: high nibble
+            row[nx >> 1] = (row[nx >> 1] & 0x0F) | hi;
+            ++nx;
+        }
+        const int pairs = (nx1 + 1 - nx) / 2;            // whole bytes
+        if (pairs > 0) memset(&row[nx >> 1], full, (size_t)pairs);
+        nx += pairs * 2;
+        if (nx <= nx1)                                   // even end: low nibble
+            row[nx >> 1] = (row[nx >> 1] & 0xF0) | lo;
+    }
 }
 
 void epd_draw_rect(EpdRect rect, uint8_t color, uint8_t* fb) {

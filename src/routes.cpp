@@ -257,7 +257,7 @@ namespace routes {
 
 bool begin() {
     sdLock();
-    if (!SD.exists(ROUTE_DIR)) SD.mkdir(ROUTE_DIR);
+    if (!sdExists(ROUTE_DIR)) SD.mkdir(ROUTE_DIR);
     sdUnlock();
     return true;
 }
@@ -396,7 +396,7 @@ bool loadFromMemory(const char* name, const char* gpx, size_t len) {
 
     // Persist to SD when a card is present so it survives a reboot.
     sdLock();
-    if (SD.exists(ROUTE_DIR) || SD.mkdir(ROUTE_DIR)) {
+    if (sdExists(ROUTE_DIR) || SD.mkdir(ROUTE_DIR)) {
         char path[64];
         snprintf(path, sizeof(path), ROUTE_DIR "/%s", name);
         File f = SD.open(path, FILE_WRITE);

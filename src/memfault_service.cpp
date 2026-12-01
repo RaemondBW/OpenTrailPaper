@@ -68,7 +68,7 @@ bool generate(Output destination, File* file = nullptr) {
 }
 
 bool matches(const char* path) {
-    if (!SD.exists(path)) return false;
+    if (!sdExists(path)) return false;
     File file = SD.open(path, FILE_READ);
     if (!file) return false;
     bool ok = generate(Output::Compare, &file) && file.size() == outputBytes;
@@ -83,7 +83,7 @@ bool saveSD() {
     bool ok = false;
     sdLock();
     if (ride_recorder::sdMounted() && !usb_storage::hostActive()) {
-        if (SD.exists(path)) {
+        if (sdExists(path)) {
             ok = matches(path); // Idempotent after reset before acknowledgement.
         } else {
             SD.mkdir("/logs");

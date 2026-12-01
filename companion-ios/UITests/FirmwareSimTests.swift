@@ -925,7 +925,7 @@ extension FirmwareSimTests {
         for _ in 0..<3 where option.exists {
             let hittable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: option)
             guard XCTWaiter.wait(for: [hittable], timeout: 5) == .completed else { continue }
-            option.tap()
+            guard tapFrameCentre(option) else { continue }
             let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: option)
             if XCTWaiter.wait(for: [closed], timeout: 3) == .completed { return }
         }
@@ -933,9 +933,26 @@ extension FirmwareSimTests {
         // hittable, and the menu then stayed open over the screen. A tap at the
         // item's own point still picks it.
         guard option.exists else { return }
-        option.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        tapFrameCentre(option)
         let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: option)
         _ = XCTWaiter.wait(for: [closed], timeout: 3)
+    }
+    /// Taps the middle of `element`'s frame, as a screen point.
+    ///
+    /// Not element.tap(), and not a coordinate made from the element: both
+    /// make XCTest compute the element's activation point first, and for a
+    /// menu item that has failed the test outright on CI with "Activation
+    /// point invalid and no suggested hit points", even with the item hittable
+    /// and its frame sound ({{30, 265.7}, {250, 42}}). A point offset from the
+    /// app's origin needs nothing but the frame.
+    @discardableResult
+    fileprivate func tapFrameCentre(_ element: XCUIElement) -> Bool {
+        guard element.exists else { return false }
+        let f = element.frame
+        guard !f.isEmpty, f.midX.isFinite, f.midY.isFinite else { return false }
+        app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: f.midX, dy: f.midY)).tap()
+        return true
     }
     fileprivate func ridePageButton(_ name: String) -> XCUIElement { button("Dashboard page \(name)") }
 

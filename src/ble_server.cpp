@@ -3311,7 +3311,7 @@ WorkoutSave saveWorkout(const char* name, const char* data, size_t len, const ch
     char path[96];
     snprintf(path, sizeof(path), "/workouts/%s", name);
     sdLock();
-    if (!SD.exists("/workouts")) SD.mkdir("/workouts");
+    if (!sdExists("/workouts")) SD.mkdir("/workouts");
     File f = SD.open(path, FILE_WRITE);
     bool ok = false;
     if (f) {

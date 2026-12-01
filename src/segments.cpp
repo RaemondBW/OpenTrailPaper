@@ -41,7 +41,7 @@ bool accept(const uint8_t* blob, size_t len, const char** err) {
 
 void begin() {
     sdLock();
-    if (!SD.exists(SEG_DIR)) SD.mkdir(SEG_DIR);
+    if (!sdExists(SEG_DIR)) SD.mkdir(SEG_DIR);
     File f = SD.open(SEG_FILE, FILE_READ);
     if (!f) {
         sdUnlock();
@@ -71,7 +71,7 @@ bool submit(const uint8_t* blob, size_t len, const char** err) {
     // for this one.
     sdLock();
     bool saved = false;
-    if (SD.exists(SEG_DIR) || SD.mkdir(SEG_DIR)) {
+    if (sdExists(SEG_DIR) || SD.mkdir(SEG_DIR)) {
         File f = SD.open(SEG_TMP, FILE_WRITE);
         if (f) {
             saved = f.write(blob, len) == len;

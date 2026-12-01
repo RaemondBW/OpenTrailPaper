@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <SD.h>
+#include <dirent.h>
 #include <ff.h>
 #include <esp_heap_caps.h>
 #include <cmath>
@@ -160,7 +161,7 @@ bool tileExists(uint64_t cell) {
     char path[96];
     tilePathForCell(cell, path, sizeof(path));
     sdLock();
-    bool got = SD.exists(path);
+    bool got = sdExists(path);
     sdUnlock();
     e.cell = cell;
     e.present = got;
@@ -305,30 +306,40 @@ bool loadFile(const char* path) {
 // (Re)build the in-memory whole-map index from the /maps headers.
 void scanMaps() {
     g_mapCount = 0;
+    // Names from one readdir() pass, then a 36-byte header read from each .ebm
+    // alone. The File::openNextFile() walk this replaces stat()ed and opened
+    // EVERY entry in /maps, the tiles/ directory and stray files included, to
+    // look at its name. The directory is closed before any file is opened (see
+    // ride_recorder's recovery for why that order matters on this stack).
+    static char names[MAX_MAPS][sizeof(g_maps[0].name)];
+    int nameCount = 0;
     sdLock();
-    if (!SD.exists(MAP_DIR)) SD.mkdir(MAP_DIR);
-    File dir = SD.open(MAP_DIR);
-    if (dir) {
-        for (File e = dir.openNextFile(); e && g_mapCount < MAX_MAPS;
-             e = dir.openNextFile()) {
-            if (!e.isDirectory()) {
-                const char* nm = e.name();
-                const char* base = strrchr(nm, '/');
-                base = base ? base + 1 : nm;
-                if (strstr(base, ".ebm")) {
-                    uint8_t h[36];
-                    double s, w, n, ee;
-                    if (e.read(h, 36) == 36 && headerBounds(h, s, w, n, ee)) {
-                        MapMeta& m = g_maps[g_mapCount++];
-                        strncpy(m.name, base, sizeof(m.name) - 1);
-                        m.name[sizeof(m.name) - 1] = 0;
-                        m.s = s; m.w = w; m.n = n; m.e = ee;
-                    }
-                }
-            }
-            e.close();
+    if (!sdExists(MAP_DIR)) SD.mkdir(MAP_DIR);
+    if (DIR* d = opendir("/sd/maps")) {   // MAP_DIR; SD.begin() mounts at /sd
+        while (nameCount < MAX_MAPS) {
+            struct dirent* e = readdir(d);
+            if (!e) break;
+            if (e->d_type != DT_REG || e->d_name[0] == '.' ||
+                !strstr(e->d_name, ".ebm") ||
+                strlen(e->d_name) >= sizeof(names[0]))
+                continue;
+            strcpy(names[nameCount++], e->d_name);
         }
-        dir.close();
+        closedir(d);
+    }
+    for (int i = 0; i < nameCount && g_mapCount < MAX_MAPS; ++i) {
+        char path[80];
+        snprintf(path, sizeof(path), "%s/%s", MAP_DIR, names[i]);
+        File e = SD.open(path, FILE_READ);
+        if (!e) continue;
+        uint8_t h[36];
+        double s, w, n, ee;
+        if (e.read(h, 36) == 36 && headerBounds(h, s, w, n, ee)) {
+            MapMeta& m = g_maps[g_mapCount++];
+            strcpy(m.name, names[i]);
+            m.s = s; m.w = w; m.n = n; m.e = ee;
+        }
+        e.close();
     }
     sdUnlock();
     diag::log("map: %d whole maps indexed", g_mapCount);
@@ -436,7 +447,7 @@ const uint8_t* ensureTileLoaded(uint64_t cell, size_t& outLen, bool mayRead = tr
     char ppath[96];
     tilePathForCell(cell, ppath, sizeof(ppath), ".poi");
     sdLock();
-    if (SD.exists(ppath)) {
+    if (sdExists(ppath)) {
         File pf = SD.open(ppath, FILE_READ);
         size_t plen = pf ? pf.size() : 0;
         uint8_t* pbuf = (pf && plen >= map_tiles::POI_HEADER_LEN)
@@ -498,9 +509,6 @@ namespace map_store {
 
 void begin(double lat, double lon) {
     MapGuard g;
-    sdLock();
-    if (!SD.exists(MAP_DIR)) SD.mkdir(MAP_DIR);
-    sdUnlock();
     // No tile scan. Tiles are found by computing their H3 ids from the
     // position, so boot only has to index the handful of whole maps.
     scanMaps();
@@ -690,7 +698,7 @@ bool saveAndActivate(const char* name, const uint8_t* data, size_t len) {
     if (!strstr(path, ".ebm")) strncat(path, ".ebm", sizeof(path) - strlen(path) - 1);
 
     sdLock();
-    if (!SD.exists(MAP_DIR)) SD.mkdir(MAP_DIR);
+    if (!sdExists(MAP_DIR)) SD.mkdir(MAP_DIR);
     bool ok = writeAll("map", path, data, len);
     sdUnlock();
     if (!ok) return false;
@@ -707,8 +715,8 @@ static void verRecover() {
     static bool done = false;
     if (done) return;
     done = true;
-    if (!SD.exists(VER_TMP)) return;
-    if (SD.exists(VER_PATH)) SD.remove(VER_TMP);
+    if (!sdExists(VER_TMP)) return;
+    if (sdExists(VER_PATH)) SD.remove(VER_TMP);
     else SD.rename(VER_TMP, VER_PATH);
 }
 
@@ -724,7 +732,7 @@ static void verAppend(uint64_t cell, bool poi, size_t len, const char* version) 
     r.size = (uint32_t)len;
     r.type = tile_versions::parse(version, r.value);
     verRecover();
-    if (r.type == tile_versions::CLEARED && !SD.exists(VER_PATH)) return;
+    if (r.type == tile_versions::CLEARED && !sdExists(VER_PATH)) return;
     uint8_t b[tile_versions::REC_LEN];
     tile_versions::encode(r, b);
     File f = SD.open(VER_PATH, FILE_APPEND);
@@ -762,8 +770,8 @@ bool saveTile(const char* id, const uint8_t* data, size_t len, const char* versi
     snprintf(path, sizeof(path), "%s/%s%s", dir, leaf, isPoi ? ".poi" : ".ebm");
 
     sdLock();
-    if (!SD.exists(MAP_DIR)) SD.mkdir(MAP_DIR);
-    if (!SD.exists(TILE_DIR)) SD.mkdir(TILE_DIR);
+    if (!sdExists(MAP_DIR)) SD.mkdir(MAP_DIR);
+    if (!sdExists(TILE_DIR)) SD.mkdir(TILE_DIR);
     // Remember the last directory we ensured exists. A bulk transfer is one
     // geographic area, so this collapses to a SINGLE exists+mkdir for the whole
     // batch instead of a pair of FAT metadata operations per tile — fewer writes
@@ -771,7 +779,7 @@ bool saveTile(const char* id, const uint8_t* data, size_t len, const char* versi
     {
         static char ensured[80] = "";
         if (strcmp(ensured, dir) != 0) {
-            if (!SD.exists(dir)) SD.mkdir(dir);
+            if (!sdExists(dir)) SD.mkdir(dir);
             snprintf(ensured, sizeof(ensured), "%s", dir);
         }
     }
@@ -973,7 +981,7 @@ void tileVersions(const char (*ids)[24], const uint32_t* sizes, int n, bool poi,
         }
         if (out) out.close();
         ok = ok && SD.remove(VER_PATH) && SD.rename(VER_TMP, VER_PATH);
-        if (!ok && !SD.exists(VER_PATH)) SD.rename(VER_TMP, VER_PATH);
+        if (!ok && !sdExists(VER_PATH)) SD.rename(VER_TMP, VER_PATH);
         else if (!ok) SD.remove(VER_TMP);
         sdUnlock();
         diag::log("tile version log %s: %d -> %d records in %ums",
