@@ -87,12 +87,12 @@ void sd_diagnostics::tick() {
     char path[64];
     snprintf(path, sizeof(path), "/logs/sdtest-%08lx-%08lx.tmp",
              (unsigned long)now, (unsigned long)++sequence);
-    bool ok = SD.exists("/logs") || SD.mkdir("/logs");
+    bool ok = sdExists("/logs") || SD.mkdir("/logs");
     bool created = false;
     uint8_t expected[512], actual[512];
     for (unsigned i = 0; i < sizeof(expected); ++i) expected[i] = (i * 37 + sequence) & 255;
     // Do not overwrite an existing file, even after a reset/millis wrap.
-    if (ok && !SD.exists(path)) {
+    if (ok && !sdExists(path)) {
         File f = SD.open(path, FILE_WRITE);
         created = (bool)f;
         ok = f && f.write(expected, sizeof(expected)) == sizeof(expected);
