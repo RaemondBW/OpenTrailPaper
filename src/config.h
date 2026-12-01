@@ -73,7 +73,7 @@
 // -DFIRMWARE_VERSION="v1.23-nightly.<commit>", so the apps can tell it from the
 // stable release and from the nightly before it. Bump this to release stable.
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION    "v1.23"
+#define FIRMWARE_VERSION    "v1.24"
 #endif
 
 // Interrupt watchdog budget, in place of the framework's 300 ms. Light sleep
