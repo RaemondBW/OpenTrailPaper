@@ -26,7 +26,7 @@ volatile uint32_t g_version = 0;
 bool writeFile(const char* text) {
     if (usb_storage::hostActive()) return false;   // the card is not ours
     sdLock();
-    if (!SD.exists(CONFIG_DIR)) SD.mkdir(CONFIG_DIR);
+    if (!sdExists(CONFIG_DIR)) SD.mkdir(CONFIG_DIR);
     SD.remove(CONFIG_PATH);
     File f = SD.open(CONFIG_PATH, FILE_WRITE);
     bool ok = (bool)f;

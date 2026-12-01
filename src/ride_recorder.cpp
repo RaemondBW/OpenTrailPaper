@@ -193,12 +193,29 @@ void recoverInterruptedRides() {
     uint32_t sizes[MAX_SCAN];
     int nameCount = 0;
     int totalSeen = 0;
+    // The quarantine markers, noted from the same listing (hash of the ride's
+    // name) so the loop below need not look each ride's marker up on the card.
+    // Past kMaxMarks it does, as before.
+    constexpr int kMaxMarks = 16;
+    uint32_t marks[kMaxMarks];
+    int markCount = 0;
+    bool marksComplete = true;
 
     auto consider = [&](const char* base, uint32_t size) {
         // Skip our own quarantine markers — they are not rides, and
         // repairing one would only breed a ".bad.bad".
         size_t len = strlen(base);
-        if (len >= 4 && strcmp(base + len - 4, ".bad") == 0) return;
+        if (len >= 4 && strcmp(base + len - 4, ".bad") == 0) {
+            char ride[40];
+            if (len - 4 < sizeof(ride) && markCount < kMaxMarks) {
+                memcpy(ride, base, len - 4);
+                ride[len - 4] = 0;
+                marks[markCount++] = rideNameHash(ride);
+            } else {
+                marksComplete = false;
+            }
+            return;
+        }
         totalSeen++;
         int slot = -1;
         if (nameCount < MAX_SCAN) {
@@ -291,7 +308,10 @@ void recoverInterruptedRides() {
         // card reader can undo.
         char mark[56];
         snprintf(mark, sizeof(mark), "%s.bad", path);
-        if (SD.exists(mark)) {
+        bool marked = false;
+        for (int m = 0; m < markCount && !marked; ++m) marked = marks[m] == key.hash;
+        // A hash match is only a hint (two names can share one): confirm it.
+        if ((marked || !marksComplete) && sdExists(mark)) {
             diag::log("ride skipped (previous recovery did not survive it): %s",
                       path);
             continue;
@@ -688,7 +708,7 @@ bool begin() {
     gpio_sleep_sel_dis((gpio_num_t)BOARD_LORA_CS);
     SPI.begin(BOARD_SPI_SCLK, BOARD_SPI_MISO, BOARD_SPI_MOSI);
     sdOk = mountLocked(true);
-    if (sdOk && !SD.exists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
+    if (sdOk && !sdExists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
     sdUnlock();
     if (!sdOk) {
         diag::log("sd: boot mount failed; recording unavailable, diagnostics in RAM/flash; use 'diag'");
@@ -882,7 +902,7 @@ bool remount(const char* why) {
     sdLock();
     SD.end();
     sdOk = mountLocked(true);
-    if (sdOk && !SD.exists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
+    if (sdOk && !sdExists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
     sdUnlock();
     diag::log("sd: remount (%s) -> %s", why, sdOk ? "ok" : "FAILED");
     return sdOk;
@@ -901,7 +921,7 @@ void retryMountIfNeeded() {
 
     sdLock();
     bool ok = mountLocked(tries < 3);   // stop logging once it's clearly absent
-    if (ok && !SD.exists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
+    if (ok && !sdExists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
     sdUnlock();
 
     if (ok) {

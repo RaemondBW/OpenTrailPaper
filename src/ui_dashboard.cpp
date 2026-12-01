@@ -2509,7 +2509,7 @@ void applySdUpdate() {
     // Holding the lock across the flash also keeps every other card user off
     // the bus while the firmware is being read, which is what you want anyway.
     sdLock();
-    if (!SD.exists("/firmware.bin")) { sdUnlock(); return; }
+    if (!sdExists("/firmware.bin")) { sdUnlock(); return; }
 
     // Rename first so a bad/interrupted flash can never boot-loop re-trying it.
     SD.remove("/firmware.applied");
