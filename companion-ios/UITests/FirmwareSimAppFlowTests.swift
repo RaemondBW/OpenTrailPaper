@@ -272,7 +272,10 @@ final class FirmwareSimAppFlowTests: XCTestCase {
         }
         XCTAssertTrue(delete.waitForExistence(timeout: 15), "no Delete ride in the row's menu")
         delete.tap()
-        let gone = Date().addingTimeInterval(10)
+        // The delete goes out as a link request, queued behind whatever the
+        // app is already asking the device (the listing it just opened); on a
+        // loaded CI runner 10 s was not always enough for it to land.
+        let gone = Date().addingTimeInterval(30)
         while onCard().contains(victim.name) && Date() < gone { Thread.sleep(forTimeInterval: 0.3) }
         XCTAssertFalse(onCard().contains(victim.name), "the ride is still on the device's card")
         XCTAssertEqual(onCard().count, 40)
