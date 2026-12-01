@@ -1,6 +1,7 @@
 #include "ride_recorder.h"
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <SD.h>
 #include <SPI.h>
 #include <driver/gpio.h>
@@ -146,6 +147,40 @@ void makeRidePath(char* out, size_t len, time_t utc) {
 // opening any file to repair. Opening a file (repair) while a directory handle
 // is still iterating is a known way to wedge / corrupt the ESP32 SD (FatFs)
 // stack — which showed up as "the device can't recognize the SD card".
+// One ride that recovery found finished: its name (hashed) and its size then.
+struct RideCheck {
+    uint32_t hash;
+    uint32_t size;
+};
+
+uint32_t rideNameHash(const char* name) {   // FNV-1a
+    uint32_t h = 2166136261u;
+    for (; *name; ++name) h = (h ^ (uint8_t)*name) * 16777619u;
+    return h;
+}
+
+constexpr const char* kVerifiedNs = "rides";
+constexpr const char* kVerifiedKey = "verified";
+
+int loadVerifiedRides(RideCheck* out, int max) {
+    Preferences p;
+    if (!p.begin(kVerifiedNs, true)) return 0;
+    const size_t len = p.isKey(kVerifiedKey) ? p.getBytesLength(kVerifiedKey) : 0;
+    int n = 0;
+    if (len && len % sizeof(RideCheck) == 0 && len <= sizeof(RideCheck) * max)
+        n = (int)(p.getBytes(kVerifiedKey, out, len) / sizeof(RideCheck));
+    p.end();
+    return n;
+}
+
+void saveVerifiedRides(const RideCheck* in, int n) {
+    Preferences p;
+    if (!p.begin(kVerifiedNs, false)) return;
+    if (n) p.putBytes(kVerifiedKey, in, sizeof(RideCheck) * n);
+    else p.remove(kVerifiedKey);
+    p.end();
+}
+
 void recoverInterruptedRides() {
     // Keep the NEWEST files when the directory outgrows the scan window, not
     // the first ones FAT happens to hand back. FAT iterates in entry order
@@ -155,42 +190,61 @@ void recoverInterruptedRides() {
     // chronological: evict the smallest name when the window is full.
     constexpr int MAX_SCAN = 32;
     char names[MAX_SCAN][40];
+    uint32_t sizes[MAX_SCAN];
     int nameCount = 0;
     int totalSeen = 0;
 
-    sdLock();
-    File dir = SD.open(RIDE_DIR);
-    if (dir) {
-        for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
-            if (!f.isDirectory()) {
-                const char* nm = f.name();
-                const char* base = strrchr(nm, '/');
-                base = base ? base + 1 : nm;
-                // Skip our own quarantine markers — they are not rides, and
-                // repairing one would only breed a ".bad.bad".
-                size_t len = strlen(base);
-                if (len >= 4 && strcmp(base + len - 4, ".bad") == 0) {
-                    f.close();
-                    continue;
-                }
-                totalSeen++;
-                int slot = -1;
-                if (nameCount < MAX_SCAN) {
-                    slot = nameCount++;
-                } else {
-                    int minIdx = 0;
-                    for (int i = 1; i < MAX_SCAN; ++i)
-                        if (strcmp(names[i], names[minIdx]) < 0) minIdx = i;
-                    if (strcmp(base, names[minIdx]) > 0) slot = minIdx;
-                }
-                if (slot >= 0) {
-                    strncpy(names[slot], base, sizeof(names[0]) - 1);
-                    names[slot][sizeof(names[0]) - 1] = 0;
-                }
-            }
-            f.close();
+    auto consider = [&](const char* base, uint32_t size) {
+        // Skip our own quarantine markers — they are not rides, and
+        // repairing one would only breed a ".bad.bad".
+        size_t len = strlen(base);
+        if (len >= 4 && strcmp(base + len - 4, ".bad") == 0) return;
+        totalSeen++;
+        int slot = -1;
+        if (nameCount < MAX_SCAN) {
+            slot = nameCount++;
+        } else {
+            int minIdx = 0;
+            for (int i = 1; i < MAX_SCAN; ++i)
+                if (strcmp(names[i], names[minIdx]) < 0) minIdx = i;
+            if (strcmp(base, names[minIdx]) > 0) slot = minIdx;
         }
-        dir.close();   // directory fully closed before any repair opens a file
+        if (slot >= 0) {
+            strncpy(names[slot], base, sizeof(names[0]) - 1);
+            names[slot][sizeof(names[0]) - 1] = 0;
+            sizes[slot] = size;
+        }
+    };
+
+    sdLock();
+    // FatFs directly, as listRides() does: f_readdir only reads directory
+    // entries, where the Arduino File walk opened every file in turn — about
+    // 2.7 s for 84 rides at the card's 4 MHz, every boot.
+    bool listed = false;
+    for (int drv = 0; drv < FF_VOLUMES && !listed; ++drv) {
+        static FF_DIR fdir;
+        static FILINFO fi;
+        char fpath[16];
+        snprintf(fpath, sizeof(fpath), "%d:" RIDE_DIR, drv);
+        if (f_opendir(&fdir, fpath) != FR_OK) continue;
+        while (f_readdir(&fdir, &fi) == FR_OK && fi.fname[0])
+            if (!(fi.fattrib & AM_DIR)) consider(fi.fname, (uint32_t)fi.fsize);
+        f_closedir(&fdir);   // closed before any repair opens a file
+        listed = true;
+    }
+    if (!listed) {
+        File dir = SD.open(RIDE_DIR);
+        if (dir) {
+            for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+                if (!f.isDirectory()) {
+                    const char* nm = f.name();
+                    const char* base = strrchr(nm, '/');
+                    consider(base ? base + 1 : nm, (uint32_t)f.size());
+                }
+                f.close();
+            }
+            dir.close();   // directory fully closed before any repair opens a file
+        }
     }
     if (totalSeen > MAX_SCAN)
         diag::log("ride recovery: %d files on card, scanning the newest %d",
@@ -201,9 +255,34 @@ void recoverInterruptedRides() {
     int deleteCount = 0;
     int repairCount = 0;
     int repaired = 0;
+
+    // Rides already found finished on an earlier boot, by name and size, so
+    // they are not opened again. The quarantine below costs a marker created
+    // and deleted on the card for every file, ~440 ms each at the card's 4 MHz:
+    // ~14 s for a full window, every boot, with the dashboard held back until
+    // recovery returns. A finished ride never changes back, and one whose size
+    // changed is no longer the file that was checked, so it is checked again.
+    // Nothing is skipped by reading it first: any read can be the fatal one the
+    // marker exists for, so a file seen for the first time still gets the full
+    // quarantine.
+    RideCheck verified[MAX_SCAN];
+    const int verifiedCount = loadVerifiedRides(verified, MAX_SCAN);
+    RideCheck nowVerified[MAX_SCAN];
+    int nowVerifiedCount = 0;
+    int skipped = 0;
     for (int i = 0; i < nameCount; ++i) {
         char path[48];
         snprintf(path, sizeof(path), RIDE_DIR "/%.39s", names[i]);
+
+        const RideCheck key = {rideNameHash(names[i]), sizes[i]};
+        bool known = false;
+        for (int k = 0; k < verifiedCount && !known; ++k)
+            known = verified[k].hash == key.hash && verified[k].size == key.size;
+        if (known) {
+            nowVerified[nowVerifiedCount++] = key;
+            ++skipped;
+            continue;
+        }
 
         // Quarantine before touching the file, clear it after. If we never get
         // to the clear — watchdog, panic, power cut — the marker survives on the
@@ -225,7 +304,9 @@ void recoverInterruptedRides() {
         // the rider never answered, then another reset) are quietly repaired.
         FitWriter::RepairResult r = FitWriter::analyze(SD, path);
         SD.remove(mark);   // survived — this file is not the problem
-        if (r.status == FitWriter::RepairResult::UNFINISHED) {
+        if (r.status == FitWriter::RepairResult::ALREADY_FINISHED) {
+            nowVerified[nowVerifiedCount++] = key;
+        } else if (r.status == FitWriter::RepairResult::UNFINISHED) {
             if (!havePendingRec || strcmp(path, pendingRecPath) > 0) {
                 // Demote the previous candidate — repair it below.
                 if (havePendingRec && repairCount < 8)
@@ -254,6 +335,14 @@ void recoverInterruptedRides() {
     }
     for (int i = 0; i < deleteCount; ++i) SD.remove(toDelete[i]);
     sdUnlock();
+
+    if (skipped)
+        diag::log("ride recovery: %d ride(s) already checked, %d scanned",
+                  skipped, nameCount - skipped);
+    // Rewritten only when it changed, so a steady boot writes no flash.
+    if (nowVerifiedCount != verifiedCount ||
+        memcmp(nowVerified, verified, sizeof(RideCheck) * nowVerifiedCount) != 0)
+        saveVerifiedRides(nowVerified, nowVerifiedCount);
 
     if (havePendingRec) {
         diag::log("ride interrupted: %s — %.2f km, %lu s — awaiting rider",
