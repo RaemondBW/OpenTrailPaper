@@ -551,7 +551,7 @@ fun MusicPreview(
     /** Volume taps (0 up, 1 down); null = drawn but dead. */
     onVolume: ((Int) -> Unit)? = null,
 ) {
-    DevicePanel(modifier, status, title = "MUSIC") { k ->
+    DevicePanel(modifier, status) { k ->
         PanelRect(108f, 96f, 324f, 324f, k, line = 2f)
         if (art != null) {
             Image(
@@ -696,7 +696,7 @@ fun StopwatchPagePreview(
         2 -> canLap ?: running
         else -> true
     }
-    DevicePanel(modifier, status, title = "STOPWATCH") { k ->
+    DevicePanel(modifier, status) { k ->
         if (lapPage != null) {
             StopwatchLapLayout(lapPage, k)
         } else {

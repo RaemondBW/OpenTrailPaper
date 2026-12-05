@@ -168,7 +168,7 @@ void drawBolt(int cx, int cy, uint8_t color, uint8_t* fb) {
 
 }  // namespace
 
-void statusBar(const RideState& s, uint8_t* fb, const char* title) {
+void statusBar(const RideState& s, uint8_t* fb) {
     const int W = epd_rotated_display_width();
 
     // Clock from GPS time (local), 24h or 12h per the setting.
@@ -195,52 +195,48 @@ void statusBar(const RideState& s, uint8_t* fb, const char* title) {
     // "GPS" text label is dropped — the dots read as signal strength and the
     // saved width keeps "· PWR" clear of the battery %.
     if (s.phoneConnected) leftX += 15 + 14;   // phone glyph width + gap
-    // With a page title the band is clock | TITLE | battery: the GPS dots are
-    // dropped so the name has the middle to itself. They are ride status, not
-    // something a menu needs.
-    int dotsW = title ? 0 : 4 * 16;
+    int dotsW = 4 * 16;
     int x = leftX;
     int bars = s.gpsFix ? (s.satellites >= 9 ? 4 : s.satellites >= 6 ? 3
                            : s.satellites >= 4 ? 2 : 1)
                         : 0;
-    if (!title)
-        for (int i = 0; i < 4; ++i) {
-            if (i < bars) epd_fill_circle(x + i * 16, 32, 5, 0x00, fb);
-            else epd_draw_circle(x + i * 16, 32, 5, 0x00, fb);
-        }
+    for (int i = 0; i < 4; ++i) {
+        if (i < bars) epd_fill_circle(x + i * 16, 32, 5, 0x00, fb);
+        else epd_draw_circle(x + i * 16, 32, 5, 0x00, fb);
+    }
     x += dotsW;
     // No usable SD card: nothing is being recorded and maps/routes are off, so
     // it leads the chips — the rider should see it before setting off, not at
     // the end of the ride. Rare, so it costs nothing on a normal day.
     if (s.sdCard != SD_CARD_OK) {
         const char* label = s.sdCard == SD_CARD_UNREADABLE ? " · SD ERR" : " · NO SD";
-        if (!title) text(&Arial_L, x, 40, label, fb);
+        text(&Arial_L, x, 40, label, fb);
         x += textWidth(&Arial_L, label);
     } else if (s.recording && s.cardFull) {
         // The card filled mid-ride: the timer runs on but nothing more reaches
         // the ride file. Same place as NO SD, for the same reason.
-        if (!title) text(&Arial_L, x, 40, " · SD FULL", fb);
+        text(&Arial_L, x, 40, " · SD FULL", fb);
         x += textWidth(&Arial_L, " · SD FULL");
     }
     // The "· HR" / "· PWR" labels only appear when connected, so they need no
     // extra checkmark — keeping them text-only frees room for the battery %.
     if (s.hrConnected) {
-        if (!title) text(&Arial_L, x, 40, " · HR", fb);
+        text(&Arial_L, x, 40, " · HR", fb);
         x += textWidth(&Arial_L, " · HR");
     }
     if (s.powerConnected) {
-        if (!title) text(&Arial_L, x, 40, " · PWR", fb);
+        text(&Arial_L, x, 40, " · PWR", fb);
         x += textWidth(&Arial_L, " · PWR");
     }
     // The wheel sensor, only while it is what the speed reads from — the
     // same quiet cue as the map's "PHONE GPS": a speed that is not coming
     // from GPS says so. Dropped rather than crowding the battery %.
     if (s.speedSource == speed_source::SENSOR) {
-        if (!title && x + textWidth(&Arial_L, " · SPD") < W - 132)
+        if (x + textWidth(&Arial_L, " · SPD") < W - 132)
             text(&Arial_L, x, 40, " · SPD", fb);
         x += textWidth(&Arial_L, " · SPD");
     }
-    if (!title && s.radar.connected && !s.ridePaused) {
+    if (s.radar.connected && !s.ridePaused) {
         const char* label = s.radar.live ? " · RDR" : " · RDR?";
         if (x + textWidth(&Arial_L, label) < W - 132)
             text(&Arial_L, x, 40, label, fb);
@@ -248,7 +244,7 @@ void statusBar(const RideState& s, uint8_t* fb, const char* title) {
     // Auto-pause: the frozen ride timer is the real signal, but a frozen number
     // needs a caption or it reads as a hang. Same label cluster as HR/PWR.
     if (s.ridePaused) {
-        if (!title) text(&Arial_L, x, 40, " · PAUSED", fb);
+        text(&Arial_L, x, 40, " · PAUSED", fb);
         x += textWidth(&Arial_L, " · PAUSED");
     }
 
@@ -271,19 +267,6 @@ void statusBar(const RideState& s, uint8_t* fb, const char* title) {
     }
 
     epd_fill_rect({0, STATUS_H - 3, W, 3}, 0x00, fb);
-    // Centred title, drawn last. The clusters are short (clock left, battery
-    // right), so a page name fits between them.
-    if (title && title[0]) {
-        // A titled bar suppresses the left cluster's chips, so the pause
-        // moves into the title itself — "MUSIC · PAUSED" — rather than
-        // silently vanishing on these pages.
-        char titled[32];
-        if (s.ridePaused) {
-            snprintf(titled, sizeof(titled), "%s · PAUSED", title);
-            title = titled;
-        }
-        label(epd_rotated_display_width() / 2, 41, title, fb, INK, &Impact_S);
-    }
 }
 
 
@@ -1236,8 +1219,6 @@ void fmtClockSec(char* out, size_t cap, int sec) {
 void ui_render_media(const RideState& s, const MediaState& m, uint8_t* fb) {
     g_dashToned = false;   // set below when grey art lands on the glass
     g_tonedCount = 0;
-    // Untitled bar: the album art says "music" better than a label could,
-    // and the untitled bar keeps the HR/PWR/PAUSED chips.
     ui::statusBar(s, fb);
 
     const int W = epd_rotated_display_width();
@@ -3104,7 +3085,7 @@ void ui_render_stopwatch(const RideState& s, const Stopwatch& sw, uint32_t now,
                          uint8_t* fb) {
     g_dashToned = false;
     g_tonedCount = 0;
-    ui::statusBar(s, fb, "STOPWATCH");
+    ui::statusBar(s, fb);
 
     const int W = epd_rotated_display_width();
     const uint32_t elapsed = sw.elapsedMs(now);

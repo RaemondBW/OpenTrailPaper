@@ -102,10 +102,9 @@ extern const EpdFont* const kValueLadder[VALUE_LADDER_N];
 int valueFontIndex(const EpdFont* const* ladder, const char* value, int availW,
                    int availH, int unitW);
 
-// `title` is drawn centred in the band — menu, settings and the list screens
-// wear the SAME status bar as the ride and map screens, with their name in it,
-// rather than each inventing a header of its own.
-void statusBar(const RideState& s, uint8_t* fb, const char* title = nullptr);
+// Every screen — ride pages, map, menu, settings and the lists — wears the same
+// status bar. It carries no page title: the screen below already says what it is.
+void statusBar(const RideState& s, uint8_t* fb);
 
 void text(const EpdFont* font, int x, int y, const char* str, uint8_t* fb,
           EpdFontFlags align = EPD_DRAW_ALIGN_LEFT, uint8_t color = 0x00);
