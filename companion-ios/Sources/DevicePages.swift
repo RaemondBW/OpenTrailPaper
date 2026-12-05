@@ -379,7 +379,7 @@ struct MusicPreview: View {
     var volumeHint: String? = nil
 
     var body: some View {
-        DevicePanel(status: status, title: "MUSIC") { k in
+        DevicePanel(status: status) { k in
             ZStack(alignment: .topLeading) {
                 // Album art frame: the cover, or a record when there is none.
                 panelRect(108, 96, 324, 324, k: k, line: 2)
@@ -546,7 +546,7 @@ struct StopwatchPagePreview: View {
     }
 
     var body: some View {
-        DevicePanel(status: status, title: "STOPWATCH") { k in
+        DevicePanel(status: status) { k in
             ZStack(alignment: .topLeading) {
                 if let lapPage {
                     StopwatchLapLayout(p: lapPage, k: k)

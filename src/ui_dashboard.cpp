@@ -4177,7 +4177,7 @@ void task(void*) {
                                  "no route loaded");
                     }
                     ui_render_menu(m, fb);
-                    ui::statusBar(s, fb, "MENU");
+                    ui::statusBar(s, fb);
                     break;
                 }
                 case SCREEN_SENSORS:
@@ -4185,11 +4185,7 @@ void task(void*) {
                 case SCREEN_HISTORY:
                 case SCREEN_DIRECTIONS:
                     renderListScreen(fb);
-                    ui::statusBar(s, fb,
-                                  screen == SCREEN_SENSORS    ? "PAIRED DEVICES"
-                                  : screen == SCREEN_ROUTES   ? "NAVIGATE"
-                                  : screen == SCREEN_HISTORY  ? "RIDES"
-                                                              : "DIRECTIONS");
+                    ui::statusBar(s, fb);
                     break;
                 case SCREEN_SETTINGS: {
                     // Mesh state comes from the SERVICE, not settings: the tap
@@ -4205,12 +4201,12 @@ void task(void*) {
                                     settings::usbDrive(),
                                     mesh_service::enabled()};
                     ui_render_settings(si, fb);
-                    ui::statusBar(s, fb, "SETTINGS");
+                    ui::statusBar(s, fb);
                     break;
                 }
                 case SCREEN_MAPLAYERS:
                     ui_render_map_layers(settings::mapLayers(), fb);
-                    ui::statusBar(s, fb, "MAP LAYERS");
+                    ui::statusBar(s, fb);
                     break;
                 case SCREEN_GPSDEBUG: {
                     GpsDebug d;
@@ -4237,7 +4233,7 @@ void task(void*) {
                     v.second = d.second;
                     v.useMiles = settings::useMiles();
                     ui_render_gps_debug(v, fb);
-                    ui::statusBar(s, fb, "GPS DEBUG");
+                    ui::statusBar(s, fb);
                     break;
                 }
             }
