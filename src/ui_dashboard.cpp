@@ -2024,6 +2024,8 @@ static void runConsoleLine(char* line) {
             ant_sensors::setPatchMask(what ? (uint8_t)strtoul(what, nullptr, 16) : 0);
         } else if (sub && !strcasecmp(sub, "crc")) {
             ant_sensors::setKeepCrc(what && !strcasecmp(what, "keep"));
+        } else if (sub && !strcasecmp(sub, "gate")) {
+            ant_sensors::setGate(!what || strcasecmp(what, "off"));
         } else if (sub && !strcasecmp(sub, "ch")) {
             ant_sensors::setCoexistChannel(what ? (uint8_t)atoi(what) : 0);
         } else if (sub && !strcasecmp(sub, "csw")) {

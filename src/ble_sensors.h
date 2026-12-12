@@ -71,10 +71,8 @@ void pairCandidate(const char* addr);   // saves for every kind it advertises
 void forget(const char* addr);          // clear one paired address
 void forgetAll();
 
-// True while a paired-but-missing sensor is being hunted — a scan is running or
-// a connect attempt is in flight. power_mgmt keeps the radio out of sleep for
-// the duration; without that the hunt does not find anything (see the note in
-// power_mgmt.cpp).
+// Hold off light sleep during a BLE hunt or connection attempt and whenever
+// the ANT node is up, including when tracking between slots.
 bool radioBusy();
 
 // True while any sensor link is up. PM normally holds sleep off; the explicit

@@ -5,19 +5,11 @@
 
 // ANT+ sensors on the ESP32's own radio (esp32-ant+, coexist mode).
 //
-// The S3 has one 2.4 GHz radio and NimBLE owns it. The ANT stack does not take
-// it away: with cfg.coexist it hooks the controller's SCAN path, so every
-// window of a running BLE passive scan is retuned to 2457 MHz / the ANT sync
-// word and the ANT+ pages are lifted out. BLE CONNECTIONS (phone, paired BLE
-// sensors) keep running between the windows; BLE SCANNING does not — the
-// windows are ANT's while a receive is open. Two things follow:
-//
-//   1. ANT+ only receives while a perpetual passive scan is running. The scan
-//      arbiter lives in ble_sensors::task: it stops ANT for the duration of a
-//      BLE hunt/connect (which needs the scan windows itself) and brings it
-//      back afterwards. Nothing here touches NimBLEScan.
-//   2. While ANT is up the radio is never quiet, so power_mgmt must treat it
-//      like a BLE sensor link (ble_sensors::anyConnected/radioBusy fold it in).
+// The S3 has one radio. NimBLE owns it and keeps BLE connections running.
+// esp32-ant retunes passive scan windows to ANT while its receiver is open.
+// With window gating, tracking channels leave the gaps between slots to BLE.
+// Searches and older libraries need every window. ble_sensors::task owns the
+// scan and keeps light sleep off for as long as the ANT node is up.
 //
 // Pairing follows the BLE policy: nothing is ever adopted on its own. A kind
 // only opens a channel once a device of that type is REMEMBERED (the library's
@@ -47,9 +39,15 @@ bool pairPending();
 // Bench: keep ANT wanted regardless of ride state (console `ant hold on`).
 void setHold(bool on);
 bool hold();
-// The node is up, i.e. the BLE scan windows are ANT's right now.
+// The ANT node is up.
 bool radioActive();
-// Bring the node up (a passive perpetual scan MUST already be running) and open
+// Up, and every open channel is locked onto its master with nothing searching,
+// pairing or scanning: the MAC then opens the receiver only around each slot
+// and the scan windows in between stay BLE scan windows (the library's
+// coexist gate), so a BLE hunt can run on the same scan. False while any
+// channel listens on every window.
+bool timeSynced();
+// Bring the node up before starting the perpetual passive scan and open
 // a channel per paired kind / pending pair; or stop it and release the windows.
 void setRadio(bool on);
 
@@ -118,6 +116,7 @@ void setCsFormat(uint8_t fmt);
 void setProximity(int8_t dbm);        // pair-search RSSI gate, 0 = any
 void setCoexistChannel(uint8_t ch);   // 0 = library default (39)
 void setKeepCrc(bool keep);           // experiment: leave BLE CRC checking on
+void setGate(bool on);                // time-gate windows to ANT slots (default on)
 void setPatchMask(uint8_t m);         // experiment: which CS patches to apply
 void setMhz(uint16_t mhz);            // experiment: window frequency, 0 = ANT+ 2457
 void setSyncOverride(const char* hex8);   // experiment: sync word to program; nullptr = off

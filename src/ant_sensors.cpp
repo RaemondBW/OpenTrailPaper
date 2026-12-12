@@ -445,6 +445,10 @@ void dumpEm(unsigned off, unsigned len) {
 static uint8_t s_fmt = 0;
 static uint8_t s_ch = 0;
 static bool s_keepCrc = false;
+// Older esp32-ant versions retune every window and lack the gate controls.
+#ifdef ANT_ESPPHY_COEXIST_LEAD_US
+static bool s_gateOff = false;
+#endif
 static uint8_t s_patch = 0;
 static uint8_t s_sync[4]; static bool s_syncOn = false;
 static uint16_t s_mhz = 0;
@@ -456,6 +460,9 @@ static void applyKnobs() {
     node.phy.cs_fmt_override = s_fmt;
     node.phy.coexist_ch = s_ch;
     node.phy.win_keep_crc = s_keepCrc;
+#ifdef ANT_ESPPHY_COEXIST_LEAD_US
+    node.phy.gate_off = s_gateOff;
+#endif
     node.phy.patch_mask = s_patch;
     memcpy(node.phy.sync_override, s_sync, 4);
     node.phy.sync_override_on = s_syncOn;
@@ -491,6 +498,15 @@ void setSyncOverride(const char* hex8) {
 }
 void setMhz(uint16_t mhz) { s_mhz = mhz; applyKnobs(); Serial.printf("[ant] window frequency override: %u MHz%s\n", mhz, mhz ? "" : " (off)"); }
 void setPatchMask(uint8_t m) { s_patch = m; applyKnobs(); Serial.printf("[ant] window patch mask 0x%02x (1 sync, 2 freq, 4 rate, 8 rxmax; 0 = all)\n", m); }
+void setGate(bool on) {
+#ifdef ANT_ESPPHY_COEXIST_LEAD_US
+    s_gateOff = !on; applyKnobs();
+    Serial.printf("[ant] window gate: %s\n", on ? "on (ANT windows only around its slots)"
+                                               : "OFF (every scan window is ANT's)");
+#else
+    Serial.println("[ant] this esp32-ant build does not support window gating");
+#endif
+}
 void setKeepCrc(bool keep) { s_keepCrc = keep; applyKnobs(); Serial.printf("[ant] window CRC check: %s\n", keep ? "kept on" : "off"); }
 
 void setCsOverride(uint8_t off, uint8_t val) {
@@ -582,6 +598,21 @@ bool pairPending() {
 }
 
 bool radioActive() { return nodeUp; }
+
+bool timeSynced() {
+#ifndef ANT_ESPPHY_COEXIST_LEAD_US
+    return false;
+#else
+    if (!nodeUp || s_gateOff || scanActive() || pairPending()) return false;
+    bool any = false;
+    for (uint8_t ch = 0; ch < KIND_COUNT; ++ch) {
+        const uint8_t st = ant_node_channel_status(&node, ch) & ANT_STATUS_STATE_MASK;
+        if (st == ANT_STATUS_SEARCHING) return false;
+        if (st == ANT_STATUS_TRACKING) any = true;
+    }
+    return any;
+#endif
+}
 
 void setRadio(bool on) {
     if (on == nodeUp) return;
@@ -778,8 +809,10 @@ bool pairDevice(uint8_t devType, uint16_t devNum, uint8_t trans) {
 }
 
 void printReport() {
-    Serial.printf("[ant] radio %s (coexist: rides NimBLE's passive scan; BLE scanning "
-                  "pauses while up)\n", nodeUp ? "UP" : "down");
+    Serial.printf("[ant] radio %s (coexist: rides NimBLE's passive scan)%s\n",
+                  nodeUp ? "UP" : "down",
+                  !nodeUp ? "" : timeSynced() ? " - time-synced, BLE scans between slots"
+                                              : " - listening on every window");
     Link ls[KIND_COUNT];
     links(ls);
     for (int k = 0; k < KIND_COUNT; ++k) {
@@ -802,7 +835,11 @@ void printReport() {
                       (unsigned long)r->rx_hook_calls, (unsigned long)r->rx_frames,
                       (unsigned long)r->rx_matched, (unsigned long)r->rx_dropped + (unsigned long)r->rx_off_dropped,
                       ant_espphy_mode_str(r->mode), (unsigned)r->cs_off);
-        Serial.printf("  phy: windows=%lu crc %s patch=0x%02x\n", (unsigned long)r->win_hook_calls,
+        Serial.printf("  phy: windows ant=%lu ", (unsigned long)r->win_hook_calls);
+#ifdef ANT_ESPPHY_COEXIST_LEAD_US
+        Serial.printf("ble=%lu gate %s ", (unsigned long)r->win_ble, r->gate_off ? "OFF" : "on");
+#endif
+        Serial.printf("crc %s patch=0x%02x\n",
                       r->win_keep_crc ? "kept ON (knob)" : "off per window", r->patch_mask);
         Serial.printf("  phy: scan rx isr=%lu last cntl|stat=%08lx hdr=%08lx\n",
                       (unsigned long)r->scan_rx_isr_calls, (unsigned long)r->scan_rx_isr_stat,

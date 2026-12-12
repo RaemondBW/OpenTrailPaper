@@ -493,6 +493,9 @@ void begin() {
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
     NimBLEScan* scan = NimBLEDevice::getScan();
     scan->setScanCallbacks(&scanCallbacks, false);
+    // The shared passive scan can run for hours. We copy candidates in the
+    // callback, so NimBLE need not retain every passing advertiser.
+    scan->setMaxResults(0);
     scan->setActiveScan(true);
     // Lower duty cycle than before (was 60/100 = 60% radio-on) to save power;
     // still finds sensors within a few seconds.
@@ -589,19 +592,12 @@ void task(void*) {
         for (int k = 0; k < KIND_COUNT; ++k)
             if (sensors[k].found && !sensors[k].connected) pendingConnect = true;
 
-        // ANT+ shares this radio (see ant_sensors.h): it receives on the
-        // windows of a perpetual PASSIVE scan and, while it does, no BLE
-        // advertisement is heard. So the two take turns, and this loop is the
-        // only place that decides who has the scan. ANT gets it whenever it has
-        // a paired sensor and sensors are in play — the same terms that arm a
-        // BLE hunt, plus "already tracking" (a live ANT strap is a link, and is
-        // held like one) — except while a BLE hunt or connect is running, which
-        // takes priority: it is short and duty-cycled, and ANT reacquires its
-        // remembered device without a search when it gets the radio back. A
-        // pair request is the one thing that pre-empts the hunt: the rider is
-        // standing there waiting for it.
-        // While a sensors list is open (screen or phone) both radios get to
-        // discover: the BLE hunt and the ANT+ scan alternate in 5 s turns.
+        // A BLE hunt can share ANT's passive scan once all open channels
+        // track their masters. Only windows around ANT slots are retuned.
+        // During ANT searches the hunt needs its own scan, so it pre-empts
+        // ANT except during explicit pairing. An open sensor list alternates
+        // discovery between the two protocols in 5 s turns. Connections
+        // always take priority over scanning.
         ant_sensors::scanWhileListOpen(scanAlways);
         const bool antScanTurn = scanAlways && ((millis() / 5000) & 1);
         if (antScanTurn) lookNow = false;
@@ -610,7 +606,8 @@ void task(void*) {
                              (antPairing || ant_sensors::anyTracking() || sensorsWanted ||
                               ant_sensors::hold() || ant_sensors::scanning());
         if (antPairing) lookNow = false;
-        const bool antNow = antWant && !lookNow && !pendingConnect;
+        const bool antNow = antWant && !pendingConnect &&
+                            (!lookNow || ant_sensors::timeSynced());
         if (!antNow && ant_sensors::radioActive()) {
             ant_sensors::setRadio(false);
             if (scan->isScanning()) scan->stop();   // the perpetual passive one
@@ -623,8 +620,11 @@ void task(void*) {
 
         // Which scan is running: ours (a BLE hunt, active, 5 s, 30 % duty) or
         // ANT's (passive, endless, continuous). NimBLE only knows "scanning".
+        // A hunt that shares with a time-synced ANT is ANT's scan: passive, so
+        // no scan responses, which reconnecting a paired sensor does not need
+        // (it matches on the advertised service).
         static bool antScan = false;
-        if (lookNow && !scan->isScanning()) {
+        if (lookNow && !antNow && !scan->isScanning()) {
             scan->setActiveScan(true);
             scan->setInterval(160);
             scan->setWindow(48);
@@ -654,12 +654,7 @@ void task(void*) {
             }
         }
 
-        // ANT's turn: a passive scan with no end (interval == window, so the
-        // radio listens continuously — an ANT+ strap sends 4 pages a second
-        // and a slot missed is a slot lost) and the node on top of it. The
-        // scan must be up BEFORE the node starts (the coexist backend hooks the
-        // scan path of a running host), and it is restarted here if a connect
-        // above stopped it.
+        // Restart the perpetual passive scan if a connect stopped it.
         if (antNow) {
             if (scan->isScanning() && !antScan) scan->stop();   // a hunt's tail
             // Node BEFORE scan: the controller calls the scan's window-start
@@ -673,8 +668,11 @@ void task(void*) {
             }
             if (!scan->isScanning()) {
                 scan->setActiveScan(false);
-                scan->setInterval(16);   // 10 ms == window: listen continuously
-                scan->setWindow(16);
+                // NimBLE takes milliseconds. Stay below esp32-ant's 12.5 ms
+                // lead time so a window starts before each expected frame.
+                constexpr uint16_t intervalMs = 10;
+                scan->setInterval(intervalMs);
+                scan->setWindow(intervalMs);
                 scan->start(0, false, true);
                 antScan = true;
             }
@@ -729,7 +727,6 @@ void task(void*) {
 
 void setScanAlways(bool on) { scanAlways = on; }
 void noteActivity() { lastActivityMs = millis(); }
-bool radioBusy() { return huntingRadio; }
 bool sleepAllowed() { return sensorSleepEnabled.load(); }
 void setSleepAllowed(bool on) {
 #ifdef PM_SENSOR_SLEEP
@@ -760,11 +757,12 @@ void reportSleep() {
     }
 }
 
-// An ANT node that is up but not yet hearing its sensor is a hunt too: the
-// scan windows are its radio, and light sleep would move them off the ANT
-// slots exactly as it moves a BLE scan window off an advertisement.
+// An ANT node that is up holds the CPU awake, tracking or not: the scan
+// windows are its radio, the window abort runs from an esp_timer and the MAC
+// from a task, and none of that has been tried under light sleep (the
+// established-link sleep path above only knows BLE connections).
 bool radioBusy() {
-    return huntingRadio || (ant_sensors::radioActive() && !ant_sensors::anyTracking());
+    return huntingRadio || ant_sensors::radioActive();
 }
 
 bool anyConnected() {
