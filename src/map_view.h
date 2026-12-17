@@ -224,8 +224,9 @@ extern const MapTouchZones kMapZoom;
 // away; the full redraw then restores it.
 void ui_map_draw_zoom_button(bool zoomIn, bool pressed, uint8_t* fb);
 
-// Native-fb-aligned mask (1 byte/fb-byte, 1 = covered) of the water in the base layer
-// last drawn. Null until the first one.
+// Opt in to tracking water for scan-mode zoom scrubs. Disabling frees the mask.
+void ui_map_collect_water(bool enabled);
+// Native-fb-aligned, 1 byte per framebuffer byte. Null when unavailable.
 const uint8_t* ui_map_dither_mask();
 
 // Street-name labels the last map frame drew (diagnostics: the frame log).

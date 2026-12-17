@@ -42,6 +42,7 @@ struct RideState {
     float    gpsSpeedKmh = 0.0f;
     float    courseDeg = 0.0f;     // heading over ground, valid when moving
     uint8_t  satellites = 0;
+    uint8_t  statusGpsBars = 0xFF; // UI snapshot only. 0xFF uses raw satellite count.
     bool     timeValid = false;
     time_t   utc = 0;              // unix time from GPS
 

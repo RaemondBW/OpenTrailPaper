@@ -1,3 +1,4 @@
+#include "gps_bars.h"
 #include "ui_render.h"
 #include "epd_compat.h"
 
@@ -197,9 +198,7 @@ void statusBar(const RideState& s, uint8_t* fb) {
     if (s.phoneConnected) leftX += 15 + 14;   // phone glyph width + gap
     int dotsW = 4 * 16;
     int x = leftX;
-    int bars = s.gpsFix ? (s.satellites >= 9 ? 4 : s.satellites >= 6 ? 3
-                           : s.satellites >= 4 ? 2 : 1)
-                        : 0;
+    const int bars = s.statusGpsBars == 0xFF ? gpsBars(s.gpsFix, s.satellites) : s.statusGpsBars;
     for (int i = 0; i < 4; ++i) {
         if (i < bars) epd_fill_circle(x + i * 16, 32, 5, 0x00, fb);
         else epd_draw_circle(x + i * 16, 32, 5, 0x00, fb);
@@ -287,7 +286,7 @@ void fillTone(const EpdRect& r, Tone t, uint8_t* fb) {
                 case TONE_50: on = ((x >> 1) + (y >> 1)) % 2 == 0; break;
                 case TONE_33: on = (y % 3) == 0; break;               // scanline
             }
-            if (on) epd_fill_rect({x, y, 1, 1}, INK, fb);
+            if (on) epd_draw_pixel(x, y, INK, fb);
         }
     }
 }

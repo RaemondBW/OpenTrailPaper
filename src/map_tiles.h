@@ -98,6 +98,17 @@ int forEachPoi(const uint8_t* poi, size_t len, PoiVisitor fn, void* ctx);
 
 // Standalone geo -> screen projection around a center point (works
 // without a loaded map; used for the route overlay).
+// One set of scale and rotation constants for a whole route.
+struct ScreenProjection {
+    ScreenProjection(double lat, double lon, float mpp, int x, int y, float rotation);
+    void project(double lat, double lon, int16_t& sx, int16_t& sy) const;
+private:
+    double centerLat, centerLon, kxl;
+    float metersPerPixel, rc, rs;
+    int centerX, centerY;
+    bool rotate;
+};
+
 void geoToScreen(double lat, double lon, double centerLat, double centerLon,
                  float metersPerPixel, int centerX, int centerY,
                  float rotateDeg, int16_t& sx, int16_t& sy);

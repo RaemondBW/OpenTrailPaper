@@ -14,6 +14,7 @@
 
 #include "EPD_Painter.h"
 #include "scan_core.h"
+#include "epd_pack.h"
 
 class EpdScan {
 public:
@@ -64,15 +65,16 @@ private:
     uint32_t* masks_[scan::kPlanes] = {};
     uint8_t* mail_ = nullptr;
     uint8_t* eraseTarget_ = nullptr;
-    uint8_t pack_[256] = {};              // a 4bpp byte as two 2-bit levels, even x high
+    PanelPacker packer_;
     const uint8_t* packFor_ = nullptr;
+    SemaphoreHandle_t completed_ = nullptr;
     SemaphoreHandle_t mailLock_ = nullptr;
     TaskHandle_t task_ = nullptr;
-    volatile bool mailFull_ = false;
-    volatile bool eraseWanted_ = false;
+    std::atomic<bool> mailFull_{false};
+    std::atomic<bool> eraseWanted_{false};
     int eraseTolerance_ = 0;
     const uint8_t* eraseBits_ = nullptr;
-    volatile bool driving_ = false;
+    std::atomic<bool> driving_{false};
 
     uint32_t frames_ = 0, erases_ = 0, overruns_ = 0;
     int64_t slowestPassUs_ = 0, slowestDiscoverUs_ = 0;

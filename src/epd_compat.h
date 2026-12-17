@@ -17,10 +17,9 @@
 //
 // The framebuffer stays in epdiy's exact 4bpp format — 2 pixels per byte, low
 // nibble = even x, 0x0 black .. 0xF white, 480 bytes per native row. Keeping
-// that format is what makes the renderers portable; conversion to
-// EPD_Painter's 8bpp level buffer happens once, at paint time (see
-// epdc_paint()), not throughout the drawing code.
-//
+// that format keeps the renderers portable. The ordinary four-level path
+// packs it directly to 2bpp. Dirty clears still use 8bpp scratch.
+
 // Implementations here are written from scratch (Bresenham, scanline fills,
 // glyph blitting) rather than copied from epdiy, which is LGPL-3.0 while this
 // project is Apache-2.0.
@@ -42,9 +41,8 @@ bool epdc_begin();
 // lifetime; never freed.
 uint8_t* epdc_framebuffer();
 
-// Push the framebuffer to the panel. Converts 4bpp -> EPD_Painter levels and
-// calls paint(), whose own delta engine drives only what changed — so there is
-// no need for the dirty-rect bookkeeping the epdiy path required.
+// Submit the framebuffer using paintPacked() for four levels. The driver
+// discovers changed pixels and drives them asynchronously.
 void epdc_paint();
 
 // Block until the panel has actually finished being driven.
@@ -75,35 +73,9 @@ bool epdc_row_skip_enabled();
 bool epdc_scan_tune(int drivePasses, int prime);
 void epdc_scan_report();
 
-// Cut the panel's high-voltage rails (VPOS/VNEG/VGH/VGL/VCOM) before deep sleep.
-//
-// Without this the TPS65185 keeps generating rails for the whole sleep. The
-// EPD_Painter backend does drop them on its own — but on a 5-second idle timer
-// run by its own `panel_idle_off` task, and shutdownDevice() stops the CPU long
-// inside that window, so the timer never fires. The enables are latched in the
-// XL9555 expander, which sits on the always-on 3V3, so nothing else drops them
-// either. (The epdiy backend powered the rails down around every paint, which is
-// why this only became a problem with the EPD_Painter port.)
-//
-// One call, after the last paint has fully completed:
-//
-//   epdc_paint_wait();       // farewell frame fully driven
-//   epdc_power_off_wait();   // sit out the driver's own 5 s idle countdown
-//
-// There USED to be an epdc_power_off_soon() that shortened the driver's idle
-// timeout to 1 s before the farewell paint, to make this wait short. That was
-// a race: the countdown is re-armed at DRIVE START and keeps ticking while
-// rows are still being clocked, so a clear or paint pass longer than the tick
-// phase had its rails cut mid-drive — the farewell screen sometimes froze
-// half-written. Waiting out the stock 5 s countdown after the drive is done
-// is slower but cannot cut a frame short.
-//
-// powerOff() itself is private to the driver, and reproducing it here would mean
-// duplicating its TPS-register-then-expander sequencing — so this drives the
-// driver's own path instead of reimplementing it.
-//
-// Safe for the image: e-paper holds its last frame with no power at all, which is
-// the whole premise of the farewell screen.
+// After epdc_paint_wait(), wait for the driver's idle-off task to lower
+// the rails. The timer starts after the final drive guard releases. Waits
+// are bounded, so always follow with epdc_power_off_verify() before sleep.
 void epdc_power_off_wait();
 
 // Last panel step before deep sleep, after the rails are verifiably down:
