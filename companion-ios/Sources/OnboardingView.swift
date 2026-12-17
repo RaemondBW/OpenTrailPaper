@@ -246,7 +246,7 @@ struct OnboardingView: View {
             art: AnyView(SketchIcon(glyph: .location, tint: tint(ble.locationPermission),
                                     active: step == 2)),
             title: "Share your location",
-            body: "Used to show your position on the map, warm-start the device's GPS so it locks on fast, and act as a backup fix when the device can't see the sky. Only while you're using the app.",
+            body: "Used to show your position on the map, warm-start the device's GPS so it locks on fast, and act as a backup fix when the device can't see the sky. This asks for access while using the app. You can enable background ride GPS separately in Settings.",
             note: AnyView(statusChip(for: ble.locationPermission,
                                      granted: "Location allowed",
                                      denied: "Location is off for this app. Open Settings to allow it — the map still works without it.",

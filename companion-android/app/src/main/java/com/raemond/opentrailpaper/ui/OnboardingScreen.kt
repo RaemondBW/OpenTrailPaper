@@ -139,8 +139,8 @@ fun OnboardingScreen(ble: BleManager, host: HostActions, onFinish: () -> Unit) {
                             title = "Share your location",
                             body = "Used to show your position on the map, warm-start the " +
                                 "device's GPS so it locks on fast, and act as a backup fix " +
-                                "when the device can't see the sky. Only while you're using " +
-                                "the app.",
+                                "when the device can't see the sky. You can enable backup GPS " +
+                                "with the screen locked in Settings.",
                             granted = "Location allowed",
                             denied = "Location is off for this app. Open Settings to allow it " +
                                 "— the map still works without it.",

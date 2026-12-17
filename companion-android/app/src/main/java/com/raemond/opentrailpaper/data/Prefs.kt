@@ -38,6 +38,10 @@ object Prefs {
         get() = sp.getString("firmwareChannel", "STABLE") ?: "STABLE"
         set(v) = sp.edit().putString("firmwareChannel", v).apply()
 
+    var backgroundRideGps: Boolean
+        get() = sp.getBoolean("backgroundRideGps", false)
+        set(v) = sp.edit().putBoolean("backgroundRideGps", v).apply()
+
     var onboarded: Boolean
         get() = sp.getBoolean(KEY_ONBOARDED, false)
         set(v) = sp.edit().putBoolean(KEY_ONBOARDED, v).apply()

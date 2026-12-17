@@ -3,6 +3,7 @@ package com.raemond.opentrailpaper
 import android.app.Application
 import com.raemond.opentrailpaper.ble.AndroidRadio
 import com.raemond.opentrailpaper.ble.BleManager
+import com.raemond.opentrailpaper.ble.RideLocationService
 import com.raemond.opentrailpaper.ble.DebugRadio
 import com.raemond.opentrailpaper.map.DebugEndpoints
 import com.raemond.opentrailpaper.data.DeviceSettingsStore
@@ -22,9 +23,9 @@ import org.osmdroid.config.Configuration
  * the screen that started the scan is gone — so it hangs off the Application
  * rather than a ViewModel, exactly as the iOS `@StateObject` on the App does.
  */
-class OpenTrailPaperApp : Application() {
+class OpenTrailPaperApp : Application(), RideLocationService.Host {
 
-    lateinit var ble: BleManager
+    override lateinit var ble: BleManager
         private set
 
     override fun onCreate() {

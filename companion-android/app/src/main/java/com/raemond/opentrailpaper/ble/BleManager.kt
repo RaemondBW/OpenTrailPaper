@@ -739,12 +739,21 @@ class BleManager(
     // Location aiding
     private val locationManager =
         app.getSystemService(Context.LOCATION_SERVICE) as LocationManager?
-    private var wantsAiding = false
+    var backgroundRideGps by mutableStateOf(Prefs.backgroundRideGps); private set
+    var rideServiceUnavailable by mutableStateOf(false); private set
+    internal var rideServiceRequested = false
+        private set
+    private var rideService: RideLocationService? = null
+    private var appVisible = false
+    private var promptShown = false
+    private var locationPolicy = RideLocationPolicy()
+    private var locationMode = RideLocationPolicy.Mode.OFF
+    private var locationDeadline = Long.MAX_VALUE
+    private var locationWatchdog: Job? = null
     private var sawStatusSinceConnect = false
     /// The link came up this attempt (STATE_CONNECTED). A connect that never
     /// got that far never reached the device, so it is no refusal.
     private var linkUpSinceConnect = false
-    private var fixStableJob: Job? = null
 
     /** Most recent phone fix, so the map screens can frame the user. */
     var lastLocation by mutableStateOf<Location?>(null); private set
@@ -967,6 +976,7 @@ class BleManager(
         // Permission granted while we were away: bring the radio up now, so the
         // device connects without the user having to hunt for a button.
         if (bluetoothPermission.isGranted) startCentral()
+        if (sawStatusSinceConnect) reconcileLocation()
     }
 
     /** Onboarding / Settings: bring Bluetooth up once it's allowed. */
@@ -1274,6 +1284,7 @@ class BleManager(
         ) {
             val copy = value
             main.post {
+                if (g !== gatt) return@post
                 noteAuthFailure(statusCode)
                 queue.complete(statusCode == BluetoothGatt.GATT_SUCCESS)
                 if (statusCode == BluetoothGatt.GATT_SUCCESS) onProtectedRead(ch.uuid)
@@ -1287,7 +1298,7 @@ class BleManager(
             value: ByteArray,
         ) {
             val copy = value
-            main.post { dispatch(ch.uuid, copy) }
+            main.post { if (g === gatt) dispatch(ch.uuid, copy) }
         }
     }
 
@@ -1411,7 +1422,6 @@ class BleManager(
         admissionWatchdog?.cancel(); admissionWatchdog = null
         rememberPairedDevice()   // an authenticated read: the device has our bond
         state = ConnState.CONNECTED
-        startLocationStream()   // warm-start + live fallback position
     }
 
     /**
@@ -1950,8 +1960,7 @@ class BleManager(
             remainingKm = le16(d, 8) / 10.0,
         )
         noteSdCard(sdBefore)
-        syncLocationStreamToDeviceFix()
-        updateBackgroundLocationMode()
+        reportRideLocation()
     }
 
     /** After a status from either path: the card went, or came back. */
@@ -3510,6 +3519,7 @@ class BleManager(
     // MARK: sensor management (the device's HR / power / cadence sensors)
 
     fun startSensorScan() {
+        if (!appVisible) return
         if (linkReady) {
             if (!has(Feature.FEATURE_SENSORS)) return
             scanningSensors = true
@@ -4484,98 +4494,158 @@ class BleManager(
 
     // MARK: GPS aiding + live phone position
 
-    // Stream the phone's location to the device: warm-starts its GPS (AGNSS
-    // seed), and serves as a fallback position + altitude source when the
-    // device's own GPS has no fix. Started on connect, stopped on disconnect.
+    // A protected read or a DeviceHello admits a link. Only a subsequent
+    // fresh ride report can request location on this connection.
+    private val locationPath: Boolean
+        get() = if (linkReady) has(Feature.FEATURE_PHONE_LOCATION) else routeChar != null
+
+    fun setAppVisible(visible: Boolean) {
+        if (appVisible == visible) return
+        appVisible = visible
+        if (visible) {
+            rideServiceUnavailable = false
+        } else {
+            if (scanningSensors) stopSensorScan()
+            locationPolicy.pocket(SystemClock.elapsedRealtime())
+        }
+        reconcileLocation()
+    }
+
+    fun enableBackgroundRideGps(enabled: Boolean) {
+        Prefs.backgroundRideGps = enabled
+        backgroundRideGps = enabled
+        rideServiceUnavailable = false
+        if (enabled && appVisible) TransferCenter.requestNotificationPermission?.invoke()
+        reconcileLocation()
+    }
+
+    private fun reportRideLocation() {
+        if (state != ConnState.CONNECTED || !admittedSinceConnect) return
+        if (!sawStatusSinceConnect) rememberPairedDevice()
+        sawStatusSinceConnect = true
+        locationPolicy.report(SystemClock.elapsedRealtime(), status.recording, status.gpsFix, status.autoPaused)
+        reconcileLocation()
+    }
+
+    internal fun rideServiceStarted(service: RideLocationService) {
+        rideService = service
+        reconcileLocation()
+    }
+
+    internal fun rideServiceStopped(service: RideLocationService) {
+        if (service !== rideService) return
+        rideService = null
+        rideServiceFailed()
+    }
+
+    internal fun rideServiceFailed() {
+        rideServiceRequested = false
+        rideServiceUnavailable = true
+        reconcileLocation()
+    }
+
+    private fun updateRideService(needed: Boolean) {
+        if (!needed) {
+            if (rideServiceRequested) {
+                rideServiceRequested = false
+                // A pending start checks the flag and stops itself on delivery.
+                rideService?.stopSelf()
+                rideService = null
+            }
+            return
+        }
+        if (!appVisible || rideServiceRequested || rideServiceUnavailable) return
+        // Starting a location service from a background BLE callback can
+        // throw on Android 12+, even with a while-in-use location grant.
+        rideServiceRequested = true
+        try {
+            ContextCompat.startForegroundService(app, Intent(app, RideLocationService::class.java))
+        } catch (e: RuntimeException) {
+            android.util.Log.w("RideGPS", "Cannot prepare location service", e)
+            rideServiceRequested = false
+            rideServiceUnavailable = true
+        }
+    }
+
+    private fun reconcileLocation() {
+        val now = SystemClock.elapsedRealtime()
+        val allowed = locationAuthorized && admittedSinceConnect && state == ConnState.CONNECTED &&
+            locationPath && locationPolicy.fresh(now)
+        val background = allowed && backgroundRideGps
+        updateRideService(background && locationPolicy.keepService(now, appVisible))
+        val next = if (allowed) locationPolicy.mode(now, appVisible, background && rideService != null)
+                   else RideLocationPolicy.Mode.OFF
+        val prompt = background && !appVisible && !rideServiceRequested &&
+            locationPolicy.mode(now, false, true) == RideLocationPolicy.Mode.RIDE
+        if (prompt != promptShown) {
+            promptShown = prompt
+            RideLocationService.prompt(app, prompt)
+        }
+        if (next != locationMode) {
+            locationMode = next
+            lastGpsProviderFixMs = 0L
+            lastAidingSent = null
+            runCatching { locationManager?.removeUpdates(locationListener) }
+            if (next != RideLocationPolicy.Mode.OFF) beginLocationUpdates(next)
+        }
+        rideService?.showSharing(next == RideLocationPolicy.Mode.RIDE)
+
+        // Ride frames arrive every second. Keep one deadline, advancing it
+        // only when it fires or when a new, earlier deadline appears.
+        val delayMs = if (allowed) locationPolicy.nextCheck(now) else null
+        if (delayMs == null || now + delayMs < locationDeadline) {
+            locationWatchdog?.cancel()
+            locationDeadline = Long.MAX_VALUE
+            if (delayMs != null) {
+                locationDeadline = now + delayMs
+                locationWatchdog = scope.launch {
+                    delay(delayMs)
+                    locationDeadline = Long.MAX_VALUE
+                    reconcileLocation()
+                }
+            }
+        }
+    }
+
+    private fun stopLocationStream() {
+        locationPolicy = RideLocationPolicy()
+        reconcileLocation()
+    }
 
     private var lastGpsProviderFixMs = 0L
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            main.post {
-                lastLocation = location
-                // Both providers are subscribed. A network fix arriving between
-                // GPS fixes is tens of metres off and has no speed or bearing;
-                // interleaved with GPS it would read as the rider jumping about.
-                // Send it only when GPS has gone quiet.
-                val now = SystemClock.elapsedRealtime()
-                if (location.provider == LocationManager.GPS_PROVIDER) {
-                    lastGpsProviderFixMs = now
-                } else if (lastGpsProviderFixMs != 0L && now - lastGpsProviderFixMs < 10_000L) {
-                    return@post
-                }
-                if (wantsAiding) transmitAiding(location)
+            // Delivered on main. A queued fix can outlive the service or link.
+            reconcileLocation()
+            if (locationMode == RideLocationPolicy.Mode.OFF || !location.hasAccuracy() ||
+                !RideLocationPolicy.usable(SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos,
+                    location.accuracy)) return
+            val now = SystemClock.elapsedRealtime()
+            if (location.provider == LocationManager.GPS_PROVIDER) {
+                lastGpsProviderFixMs = now
+            } else if (lastGpsProviderFixMs != 0L && now - lastGpsProviderFixMs < 10_000L) {
+                return
             }
+            lastLocation = location
+            transmitAiding(location)
         }
 
         @Deprecated("Required by the pre-30 interface")
         override fun onStatusChanged(provider: String?, statusCode: Int, extras: Bundle?) = Unit
-
         override fun onProviderEnabled(provider: String) = Unit
         override fun onProviderDisabled(provider: String) = Unit
     }
 
-    /** Begin streaming the phone's location to the device. */
-    /** Somewhere to send the phone's position. */
-    private val locationPath: Boolean
-        get() = if (linkReady) has(Feature.FEATURE_PHONE_LOCATION) else routeChar != null
-
-    fun startLocationStream() {
-        if (!locationPath) return
-        if (!locationAuthorized) { wantsAiding = false; return }
-        wantsAiding = true
-        beginLocationUpdates()
-    }
-
-    private fun beginLocationUpdates() {
+    private fun beginLocationUpdates(mode: RideLocationPolicy.Mode) {
         val lm = locationManager ?: return
-        if (!locationAuthorized) return
-        // While a ride is recording these fixes are the head unit's fallback
-        // TRACK whenever its own receiver has nothing, and a track sampled every
-        // few seconds cuts corners — so ask for 1 s then, and a lazy 3 s
-        // otherwise (seeding the receiver only needs a rough position).
-        val interval = if (status.recording) 1000L else 3000L
-        runCatching {
-            lm.removeUpdates(locationListener)
-            for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
-                if (lm.isProviderEnabled(provider)) {
-                    lm.requestLocationUpdates(provider, interval, 0f, locationListener, Looper.getMainLooper())
-                }
+        val interval = if (mode == RideLocationPolicy.Mode.RIDE) 1000L else 3000L
+        for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+            // Register even when temporarily disabled so updates can resume
+            // when the rider switches location back on.
+            runCatching {
+                lm.requestLocationUpdates(provider, interval, 0f, locationListener, Looper.getMainLooper())
             }
-            lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?.let { lastLocation = it; transmitAiding(it) }
-        }
-        updateBackgroundLocationMode()
-    }
-
-    /**
-     * Tie the foreground service to the ride state. Android will only keep
-     * location running with the screen off inside a location-typed foreground
-     * service, and only a RECORDING ride warrants that — this is the analogue of
-     * iOS's `allowsBackgroundLocationUpdates`, including the reason it is gated:
-     * tracking in the background while idle is what actually costs the battery.
-     */
-    private fun updateBackgroundLocationMode() {
-        val shouldRun = wantsAiding && status.recording && locationAuthorized
-        if (shouldRun == rideServiceRunning) return
-        rideServiceRunning = shouldRun
-        val intent = Intent(app, RideLocationService::class.java)
-        if (shouldRun) {
-            ContextCompat.startForegroundService(app, intent)
-            beginLocationUpdates()   // re-request at the tighter recording interval
-        } else {
-            app.stopService(intent)
-        }
-    }
-
-    private var rideServiceRunning = false
-
-    fun stopLocationStream() {
-        wantsAiding = false
-        runCatching { locationManager?.removeUpdates(locationListener) }
-        if (rideServiceRunning) {
-            rideServiceRunning = false
-            app.stopService(Intent(app, RideLocationService::class.java))
         }
     }
 
@@ -4587,9 +4657,6 @@ class BleManager(
         val now = System.currentTimeMillis()
         if (last != null && now - last < minGap) return
 
-        // A cached fix (the getLastKnownLocation seed) says nothing about how
-        // we're moving NOW.
-        val current = SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos < 10_000_000_000L
         if (linkReady) {
             val b = PhoneLocation.newBuilder()
                 .setLatE7((loc.latitude * 1e7).roundToLong().toInt())
@@ -4598,8 +4665,8 @@ class BleManager(
                 .setAltM(loc.altitude.roundToInt().coerceIn(-2000, 9000))
             // Absent = unknown, where the legacy packet needed sentinels.
             if (loc.hasAccuracy() && loc.accuracy > 0) b.setAccuracyM(loc.accuracy.roundToInt().coerceIn(1, 9999))
-            if (current && loc.hasSpeed() && loc.speed >= 0f) b.setSpeedCms((loc.speed * 100f).roundToInt())
-            if (current && loc.hasBearing()) {
+            if (loc.hasSpeed() && loc.speed >= 0f) b.setSpeedCms((loc.speed * 100f).roundToInt())
+            if (loc.hasBearing()) {
                 b.setCourseCdeg(((loc.bearing % 360f + 360f) % 360f * 100f).roundToInt().coerceIn(0, 35999))
             }
             if (link.send(PhoneMsg.newBuilder().setLocation(b), numbered = false)) lastAidingSent = now
@@ -4618,47 +4685,12 @@ class BleManager(
         // is its position source. 0xFFFF = none (no speed/bearing on the fix,
         // e.g. stationary or a network fix); the device then derives or holds.
         // Firmware before this ignores the trailing bytes.
-        p.i16(if (current && loc.hasSpeed() && loc.speed >= 0f)
+        p.i16(if (loc.hasSpeed() && loc.speed >= 0f)
             (loc.speed * 100f).roundToInt().coerceIn(0, 0xFFFE) else 0xFFFF)
-        p.i16(if (current && loc.hasBearing())
+        p.i16(if (loc.hasBearing())
             ((loc.bearing % 360f + 360f) % 360f * 100f).roundToInt().coerceIn(0, 35999) else 0xFFFF)
         writeChar(routeChar, p.bytes())
         lastAidingSent = now
-    }
-
-    /**
-     * Only run the phone's GPS while the device NEEDS it. Once the head unit has
-     * its own fix, stop streaming; resume if it loses it. Debounced so a brief
-     * dropout doesn't flap the stream.
-     */
-    private fun syncLocationStreamToDeviceFix() {
-        if (state != ConnState.CONNECTED || !locationPath) return
-        val firstStatus = !sawStatusSinceConnect
-        sawStatusSinceConnect = true
-        if (firstStatus) rememberPairedDevice()   // the device admitted us: ours
-        if (status.gpsFix) {
-            // The device was ALREADY locked when we connected. We start the
-            // stream the moment the route characteristic shows up, before the
-            // device has said anything about itself, so this is the first chance
-            // to know it was never needed — drop it now rather than running the
-            // phone's GPS through the debounce window. That window exists to
-            // ride out a DROPOUT mid-ride, not to delay this.
-            if (firstStatus) {
-                fixStableJob?.cancel(); fixStableJob = null
-                if (wantsAiding) stopLocationStream()
-                return
-            }
-            if (wantsAiding && fixStableJob == null) {
-                fixStableJob = scope.launch {
-                    delay(8_000)                          // fix held 8 s
-                    if (status.gpsFix) stopLocationStream()
-                    fixStableJob = null
-                }
-            }
-        } else {
-            fixStableJob?.cancel(); fixStableJob = null
-            if (!wantsAiding) startLocationStream()       // device is cold again — help it
-        }
     }
 
     // MARK: - phone link: session and pushes
@@ -4844,8 +4876,7 @@ class BleManager(
             val sdBefore = status.sdCard
             status = LinkCodec.status(f.ride)
             noteSdCard(sdBefore)
-            syncLocationStreamToDeviceFix()
-            updateBackgroundLocationMode()
+            reportRideLocation()
         }
     }
 

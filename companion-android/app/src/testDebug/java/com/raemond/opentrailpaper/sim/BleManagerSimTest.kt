@@ -8,6 +8,7 @@ import com.raemond.opentrailpaper.ble.BleManager
 import com.raemond.opentrailpaper.ble.BleManager.ConnState
 import com.raemond.opentrailpaper.ble.BleManager.PairingIssue
 import com.raemond.opentrailpaper.ble.SimRadio
+import com.raemond.opentrailpaper.ble.RideLocationService
 import com.raemond.opentrailpaper.data.DeviceSettingsStore
 import com.raemond.opentrailpaper.data.Prefs
 import com.raemond.opentrailpaper.data.RideListingStore
@@ -31,7 +32,8 @@ import org.robolectric.annotation.Config
 import java.time.Duration
 
 /** Robolectric's application, with the app's stores but no BleManager of its own. */
-class SimTestApp : Application() {
+class SimTestApp : Application(), RideLocationService.Host {
+    override lateinit var ble: BleManager
     override fun onCreate() {
         super.onCreate()
         Prefs.init(this)
@@ -104,7 +106,7 @@ class BleManagerSimTest {
         ).also { radios += it }
     }
 
-    private fun manager(radio: SimRadio) = BleManager(app, radio)
+    private fun manager(radio: SimRadio) = BleManager(app, radio).also { it.setAppVisible(true) }
 
     /**
      * Run the main looper with the clock moving as the wall clock does, until
@@ -419,22 +421,92 @@ class BleManagerSimTest {
         val radio = radio()
         val ble = manager(radio)
         waitFor("connected", 30_000) { connectedOverLink(ble) }
-        // The stream starts the moment the device admits us (markAdmitted),
-        // often within the same looper step as the first status; what matters
-        // is that it is gone well inside the 8 s debounce, and stays gone.
+        // The first fix report must not start an unnecessary overlap window.
         val up = System.currentTimeMillis()
         waitFor("the phone's GPS stream stopped (device already locked)", 4_000) {
-            shadowOf(lm).locationUpdateListeners.isEmpty()
+            shadowOf(lm).requestLocationUpdateListeners.isEmpty()
         }
         println("location stream stopped ${System.currentTimeMillis() - up} ms after the link came up")
         runFor(3_000) {
-            if (shadowOf(lm).locationUpdateListeners.isNotEmpty()) fail("the location stream came back\n${dump()}")
+            if (shadowOf(lm).requestLocationUpdateListeners.isNotEmpty()) fail("the location stream came back\n${dump()}")
         }
         // And the other way (the observation works): the device loses its
         // fix, the phone starts helping it.
         sim.cmd("gps", "fix" to false)
         waitFor("the phone's GPS stream restarted for a device without a fix", 15_000) {
-            shadowOf(lm).locationUpdateListeners.isNotEmpty()
+            shadowOf(lm).requestLocationUpdateListeners.isNotEmpty()
+        }
+    }
+
+    @Test
+    fun connectionWhileLockedRequiresUserAction() {
+        shadowOf(app).grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.POST_NOTIFICATIONS)
+        val lm = app.getSystemService(android.location.LocationManager::class.java)
+        val notifications = app.getSystemService(android.app.NotificationManager::class.java)
+        Prefs.backgroundRideGps = true
+        sim.cmd("gps", "fix" to false)
+        val ble = BleManager(app, radio())
+        waitFor("connected in background", 30_000) { connectedOverLink(ble) }
+        sim.cmd("button", "name" to "boot")
+        waitFor("backup prompt", 15_000) { ble.status.recording && notifications.activeNotifications.isNotEmpty() }
+        assertTrue(!ble.rideServiceRequested)
+        assertTrue(shadowOf(lm).requestLocationUpdateListeners.isEmpty())
+        ble.setAppVisible(true)
+        assertTrue(ble.rideServiceRequested)
+        assertTrue(notifications.activeNotifications.isEmpty())
+        ble.enableBackgroundRideGps(false)
+        ble.setAppVisible(false)
+        assertTrue(!ble.rideServiceRequested)
+        assertTrue(shadowOf(lm).requestLocationUpdateListeners.isEmpty())
+    }
+
+    @Test
+    fun lockedRideUsesPreparedServiceAndDisablesGpsOnDisconnect() {
+        shadowOf(app).grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.FOREGROUND_SERVICE, Manifest.permission.FOREGROUND_SERVICE_LOCATION)
+        val lm = app.getSystemService(android.location.LocationManager::class.java)
+        shadowOf(lm).setProviderEnabled(android.location.LocationManager.GPS_PROVIDER, true)
+        sim.cmd("gps", "fix" to false)
+        val ble = manager(radio())
+        (app as SimTestApp).ble = ble
+        ble.enableBackgroundRideGps(true)
+        waitFor("service requested on authenticated status", 30_000) { ble.rideServiceRequested }
+        val service = org.robolectric.Robolectric.buildService(RideLocationService::class.java)
+            .create().startCommand(0, 1)
+        try {
+            ble.setAppVisible(false)
+            assertTrue(shadowOf(lm).requestLocationUpdateListeners.isEmpty())
+            sim.cmd("button", "name" to "boot")
+            waitFor("locked phone starts backup GPS", 15_000) {
+                ble.status.recording && shadowOf(lm).requestLocationUpdateListeners.isNotEmpty()
+            }
+            val before = sim.logSeq()
+            shadowOf(lm).simulateLocation(android.location.Location(android.location.LocationManager.GPS_PROVIDER).apply {
+                latitude = 37.77
+                longitude = -122.45
+                accuracy = 5f
+                speed = 7f
+                time = System.currentTimeMillis()
+                elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos()
+            })
+            waitFor("recorder accepted the phone fix", 8_000) {
+                sim.logSince(before).any { "rec: position source -> PHONE" in it }
+            }
+            sim.cmd("gps", "lat" to 37.77, "lon" to -122.45, "fix" to true, "sats" to 9)
+            waitFor("stable device fix stops backup GPS", 25_000) {
+                ble.status.gpsFix && shadowOf(lm).requestLocationUpdateListeners.isEmpty()
+            }
+            assertTrue(ble.rideServiceRequested)
+            sim.cmd("gps", "fix" to false)
+            waitFor("loss of fix restores backup GPS", 15_000) {
+                shadowOf(lm).requestLocationUpdateListeners.isNotEmpty()
+            }
+            sim.dropPhone(0x08)
+            waitFor("disconnect clears location", 10_000) {
+                !ble.rideServiceRequested && shadowOf(lm).requestLocationUpdateListeners.isEmpty()
+            }
+        } finally {
+            service.destroy()
         }
     }
 

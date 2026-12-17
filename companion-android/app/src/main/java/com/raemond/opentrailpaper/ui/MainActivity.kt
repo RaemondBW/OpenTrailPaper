@@ -66,11 +66,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        ble.setAppVisible(true)
         TransferCenter.appVisible = true
         TransferCenter.requestNotificationPermission = ::askForNotificationsOnce
     }
 
     override fun onStop() {
+        ble.setAppVisible(false)
         TransferCenter.appVisible = false
         TransferCenter.requestNotificationPermission = null
         super.onStop()

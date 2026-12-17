@@ -113,6 +113,7 @@ class SensorsMediaSimTest {
 
     private fun connected(): BleManager {
         val ble = BleManager(app, radio())
+        ble.setAppVisible(true)
         waitFor("connect, pair and Hello", 30_000) {
             ble.state == ConnState.CONNECTED && ble.linkReady && ble.deviceHello != null
         }
@@ -123,6 +124,18 @@ class SensorsMediaSimTest {
     private fun media() = sim.cmd("media_state").getAsJsonObject("media")
 
     // ---- sensors ------------------------------------------------------------------------------
+
+    @Test
+    fun pocketingPhoneEndsManualSensorScan() {
+        val ble = connected()
+        fun scanning() = sim.status().getAsJsonObject("ble").get("scanning").asBoolean
+        ble.startSensorScan()
+        waitFor("manual scan", 10_000) { scanning() }
+        ble.setAppVisible(false)
+        waitFor("scan stopped", 10_000) { !ble.scanningSensors && !scanning() }
+        ble.startSensorScan()
+        assertFalse(ble.scanningSensors)
+    }
 
     /**
      * The Sensors sheet: its scan lists the strap by name, Pair connects it
