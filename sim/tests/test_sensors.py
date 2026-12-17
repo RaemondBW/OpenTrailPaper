@@ -443,6 +443,22 @@ def test_the_ride_file_carries_sensor_values_and_drops_stale_ones(device, link):
     assert abs(ses["avg_power_w"] - sum(pows) / len(pows)) <= 1, (ses, pows)
 
 
+def test_sensor_trace_before_first_fix(device, link):
+    """Neither GPS has a fix yet. Keep sensor time series without inventing travel."""
+    add_and_pair(device, link, "hr", bpm=143)
+    add_and_pair(device, link, "power", watts=201, cadence=83)
+    eventually(lambda: state(device), lambda s: s["hr_bpm"] == 143 and s["power_w"] == 201,
+               "strap and pedals never connected", 25)
+    start_ride(device, gps=False)
+    device.wait_status(lambda s: s["ride"]["elapsed_s"] >= 8, timeout=20 * TIME_SCALE)
+    recs = fit.records(save_ride(device))
+    assert len(recs) >= 7
+    assert all(r["lat"] is None and r["lon"] is None and r["speed_ms"] is None and
+               r["distance_m"] == 0 for r in recs)
+    assert all(r["hr_bpm"] == 143 and r["power_w"] == 201 for r in recs)
+    assert recs[-1]["timestamp"] > recs[0]["timestamp"]
+
+
 def test_an_indoor_ride_on_a_wheel_sensor_records_distance_and_speed(device, link):
     """A trainer ride: no fix ever, but a wheel sensor. The records are
     position-less and still carry the wheel's speed and a growing distance,
