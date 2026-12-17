@@ -20,6 +20,7 @@ void dumpToSerial(); // works without a card; never consumes buffered data
 // otherwise maxBytes from that offset. maxBytes 256..262144.
 void dumpSDToSerial(const char* name, long offset, size_t maxBytes);
 void listSDLogs();                    // "[sdlog] file <name> <size>" per /logs file
+bool validSerialLogName(const char* name);  // also accepts saved Memfault dumps
 bool validLogName(const char* name);  // a bare /logs file name, no path
 void checkpoint(const char* reason); // bounded NVS fallback, at most once/boot
 
