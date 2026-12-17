@@ -36,6 +36,7 @@ struct DashField: Identifiable, Hashable {
         .init(id: "sats",       label: "Satellites",   detail: "GPS"),
         .init(id: "clock",      label: "Clock",        detail: "Time of day"),
         .init(id: "routeleft",  label: "Route left",   detail: "Distance to the end of the route"),
+        .init(id: "sensors", label: "Sensors", detail: "Battery levels of connected sensors"),
         .init(id: "radar", label: "Radar", detail: "Varia rear traffic · vertical tile"),
     ]
 
@@ -321,7 +322,7 @@ struct DashConfig: Equatable {
                 }
             } else if tok.first == "map" {
                 for i in 0..<3 where tok.count > i + 1 {
-                    if tok[i + 1] != "radar", DashField.named(String(tok[i + 1])) != nil {
+                    if tok[i + 1] != "radar", tok[i + 1] != "sensors", DashField.named(String(tok[i + 1])) != nil {
                         strip[i] = String(tok[i + 1])
                     }
                 }

@@ -2,6 +2,7 @@
 #include "ui_render.h"
 #include "epd_compat.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,9 @@ const EpdRect kDiscardButton = {276, 700, 240, 96};
 const EpdRect kResumeButton  = {24, 816, 492, 96};
 
 namespace {
+constexpr const char* kSensorLabels[] = {"HR", "PWR", "CAD", "RDR", "SPD"};
+static_assert(sizeof(kSensorLabels) / sizeof(*kSensorLabels) == ble_sensors::KIND_COUNT, "battery labels");
+
 // Defined further down with the other formatters; declared here so the status
 // bar and the CLOCK dashboard field share one implementation.
 void formatClock(char* out, size_t len, const RideState& s);
@@ -847,6 +851,48 @@ void dashCell(int x0, int y0, int x1, int y1, const char* labelStr,
 // plain file-static because only the UI task ever renders.
 bool g_dashToned = false;
 
+uint8_t dashBatteryWarning(uint8_t field, const RideState& s) {
+    using namespace ble_sensors;
+    const auto& levels = s.sensorBatteries;
+    int kind;
+    switch (field) {
+        case DF_HEART_RATE: kind = KIND_HR; break;
+        case DF_POWER:
+        case DF_POWER3S: kind = KIND_POWER; break;
+        case DF_CADENCE: kind = s.cadenceSource; break;
+        case DF_SPEED:
+            if (s.speedSource != speed_source::SENSOR) return 0;
+            // A dedicated wheel link takes priority over a combo CSC sensor.
+            kind = levels.connected & (1u << KIND_SPEED) ? KIND_SPEED : KIND_CSC;
+            break;
+        case DF_RADAR: kind = KIND_RADAR; break;
+        case DF_SENSORS: kind = levels.lowestWarning(); break;
+        default: return 0;
+    }
+    if (kind < 0 || kind >= KIND_COUNT || !(levels.connected & (1u << kind))) return 0;
+    const uint8_t pct = levels.pct[kind];
+    return pct <= BATTERY_CRITICAL ? 2 : pct <= BATTERY_LOW ? 1 : 0;
+}
+
+// A fixed 32 x 17 glyph. In narrow half cells the battery fits above even
+// the longest caption. No animation or changing fill level on e-paper.
+static void lowBatteryIcon(const EpdRect& r, uint8_t warning, uint8_t* fb,
+                           uint8_t ink = ui::INK, int top = 9) {
+    if (!warning || r.height < top + 20) return;
+    const uint8_t paper = ink == ui::INK ? ui::PAPER : ui::INK;
+    const int x = r.x + r.width - 44, y = r.y + top;
+    epd_fill_rect({x, y, 28, 17}, ink, fb);
+    epd_fill_rect({x + 28, y + 5, 4, 7}, ink, fb);
+    if (warning == 1) {
+        epd_fill_rect({x + 2, y + 2, 24, 13}, paper, fb);
+        epd_fill_rect({x + 4, y + 4, 5, 9}, ink, fb);
+    }
+    const uint8_t mark = warning == 1 ? ink : paper;
+    const int ex = x + (warning == 1 ? 16 : 12);
+    epd_fill_rect({ex, y + 3, 4, 7}, mark, fb);
+    epd_fill_rect({ex, y + 11, 4, 3}, mark, fb);
+}
+
 void ui_render_radar(const RideState& s, const EpdRect& r, uint8_t* fb) {
     const RadarState& radar = s.radar;
     const int cx = r.x + r.width / 2;
@@ -860,6 +906,8 @@ void ui_render_radar(const RideState& s, const EpdRect& r, uint8_t* fb) {
     const char* title = !radar.connected ? "OFFLINE" : !live ? "NO SIGNAL"
                          : !radar.count ? "ALL CLEAR" : near ? "CAR BACK" : "BEHIND";
     ui::label(cx, r.y + 25, title, fb, ink);
+    // Beside the count so the alert never covers CAR BACK or NO SIGNAL.
+    lowBatteryIcon(r, dashBatteryWarning(DF_RADAR, s), fb, ink, 40);
     char count[8];
     if (live) snprintf(count, sizeof(count), "%u", radar.count);
     else snprintf(count, sizeof(count), "--");
@@ -906,6 +954,85 @@ void ui_render_radar(const RideState& s, const EpdRect& r, uint8_t* fb) {
         ui::text(&Impact_T, r.x + 116, y + 8, distance, fb, EPD_DRAW_ALIGN_CENTER);
         ui::text(&Arial_L, r.x + 116, y + 29, s.useMiles ? "ft" : "m", fb, EPD_DRAW_ALIGN_CENTER);
         labelBottom = y + 36;
+    }
+}
+
+// One slot per physical BLE connection. Reserve space for 100% so a changed
+// reading does not resize its neighbours. Highlight just the low labels.
+static void sensorBatteryCell(const EpdRect& r, const RideState& s, uint8_t* fb) {
+    const auto& levels = s.sensorBatteries;
+    for (int b = 0; b < ui::RULE; ++b)
+        epd_draw_rect({r.x+b, r.y+b, r.width-2*b, r.height-2*b}, ui::INK, fb);
+    int slots[ble_sensors::KIND_COUNT], n = 0, lowest = 0;
+    for (int k = 0; k < ble_sensors::KIND_COUNT; ++k) {
+        if (!(levels.connected & (1u << k))) continue;
+        if (!n || levels.pct[k] < levels.pct[lowest]) lowest = k;
+        slots[n++] = k;
+    }
+    const int cx = r.x + r.width / 2;
+    const int cols = n == 0 ? 1 : std::min(n, std::max(1, (r.width - 12) / 90));
+    const int rows = n == 0 ? 1 : (n + cols - 1) / cols;
+    const int header = r.height >= rows * 25 + 50 ? 36 : 0;
+    if (header) {
+        const auto* font = r.width >= 210 && r.height >= 130 ? &Arial_B : &Arial_L;
+        const int x = r.x + ui::CELL_PAD + ui::labelWidth(font, "SENSORS") / 2;
+        ui::label(x, r.y + 27, "SENSORS", fb, ui::INK, font);
+        lowBatteryIcon(r, dashBatteryWarning(DF_SENSORS, s), fb);
+    }
+    const int h = (r.height - header - 12) / rows;
+    const int w = (r.width - 12) / cols;
+    if (!n || h < 25) {
+        // Very short half tiles beside radar: keep the lowest level visible.
+        if (r.height < 20) return;
+        char line[32] = "NO SENSORS";
+        const bool low = n && levels.pct[lowest] <= ble_sensors::BATTERY_LOW;
+        if (n) {
+            const auto pct = levels.pct[lowest];
+            char extra[8] = "";
+            if (n > 1) snprintf(extra, sizeof(extra), " +%d", n - 1);
+            if (pct <= 100)
+                snprintf(line, sizeof(line), "%s %u%%%s%s", kSensorLabels[lowest],
+                         (unsigned)pct, pct <= ble_sensors::BATTERY_CRITICAL ? "!" : "", extra);
+            else snprintf(line, sizeof(line), "%s --%s", kSensorLabels[lowest], extra);
+        }
+        if (low) epd_fill_rect({r.x + 4, r.y + 4, r.width - 8, r.height - 8}, ui::INK, fb);
+        ui::text(&Arial_L, cx, r.y + (r.height + header) / 2 + 5, line, fb,
+                 EPD_DRAW_ALIGN_CENTER, low ? ui::PAPER : ui::INK);
+        return;
+    }
+    const bool stacked = h >= 70;
+    const auto* font = &Arial_L;
+    if (stacked) {
+        for (const auto* face : ui::kValueLadder) {
+            if (epdc_digit_height(face) <= h - 40 && ui::textWidth(face, "100%") <= w - 16) {
+                font = face;
+                break;
+            }
+        }
+    } else if (w >= 134 && h >= 32) font = &Arial_B;
+    for (int i = 0; i < n; ++i) {
+        const int k = slots[i], row = i / cols, col = i % cols;
+        const int x = cx + (2 * col + 1 - std::min(cols, n - row * cols)) * w / 2;
+        const int y = r.y + header + 6 + row * h + h / 2;
+        const uint8_t pct = levels.pct[k];
+        const bool low = pct <= ble_sensors::BATTERY_LOW;
+        const uint8_t fg = low ? ui::PAPER : ui::INK;
+        if (low && !stacked)
+            epd_fill_rect({x - w/2 + 3, y - h/2 + 2, w - 6, h - 4}, ui::INK, fb);
+        char value[12] = "--";
+        if (pct <= 100)
+            snprintf(value, sizeof(value), "%u%%%s", (unsigned)pct,
+                     pct <= ble_sensors::BATTERY_CRITICAL ? "!" : "");
+        if (stacked) {
+            const int height = epdc_digit_height(font);
+            if (low) epd_fill_rect({x - 26, y - height/2 - 15, 52, 19}, ui::INK, fb);
+            ui::label(x, y - height/2, kSensorLabels[k], fb, fg);
+            ui::text(font, x, y + height/2 + 9, value, fb, EPD_DRAW_ALIGN_CENTER);
+        } else {
+            char line[24];
+            snprintf(line, sizeof(line), "%s %s", kSensorLabels[k], value);
+            ui::text(font, x, y + (font == &Arial_B ? 8 : 6), line, fb, EPD_DRAW_ALIGN_CENTER, fg);
+        }
     }
 }
 
@@ -1027,7 +1154,7 @@ void ui_render_dashboard(const RideState& s, bool navActive,
         const int halfW = (contentW - ui::GUTTER) / 2;
         for (int c = 0; c < row.count; ++c) {
             const DashItem& it = L.items[row.first + c];
-            Placed& p = placed[placedN++];
+            Placed& p = placed[placedN];
             p.r.y = y;
             p.r.height = rowH;
             if (row.count == 2) {
@@ -1037,6 +1164,11 @@ void ui_render_dashboard(const RideState& s, bool navActive,
                 p.r.x = ui::CONTENT_X;
                 p.r.width = contentW;
             }
+            if (it.field == DF_SENSORS) {
+                sensorBatteryCell(p.r, s, fb);
+                continue;
+            }
+            ++placedN;
             p.field = it.field;
             p.size = it.size;
             p.hero = (it.size == DZ_HERO && row.count == 1 && rowH >= 200);
@@ -1100,6 +1232,14 @@ void ui_render_dashboard(const RideState& s, bool navActive,
             ui::cell(p.r, dashFieldLabel(p.field), p.value, p.unit, fb, p.stale,
                      ui::kValueLadder[classIdx[p.size][wb]],
                      ui::kLabelLadder[labelIdx]);
+        }
+        const auto warning = dashBatteryWarning(p.field, s);
+        if (warning) {
+            // Share the caption line when there is room, otherwise the top
+            // margin. Keep every other tile's caption and value size fixed.
+            const int labelW = ui::labelWidth(ui::kLabelLadder[labelIdx], dashFieldLabel(p.field));
+            const int top = p.hero ? 19 : labelW + ui::CELL_PAD + 50 <= p.r.width ? 24 : 6;
+            lowBatteryIcon(p.r, warning, fb, ui::INK, top);
         }
     }
 }
@@ -1486,6 +1626,29 @@ static void drawRowMarker(int rowY, uint8_t fg, uint8_t* fb) {
     epd_fill_triangle(x, cy - 14, x, cy + 14, x + 20, cy, fg, fb);
 }
 
+// A third line in the Paired Devices tile. It sits below the chevron, so
+// all five links fit at the smaller label size without truncation or paging.
+static void menuSensorLevels(const MenuInfo& m, int count, int x, int y, uint8_t* fb) {
+    const bool compact = count > 3;
+    const EpdFont* font = compact ? &Arial_L : &Arial_B;
+    for (int k = 0; k < ble_sensors::KIND_COUNT; ++k) {
+        if (!(m.sensorBatteries.connected & (1u << k))) continue;
+        const uint8_t pct = m.sensorBatteries.pct[k];
+        char label[16];
+        if (pct == ble_sensors::BATTERY_UNKNOWN)
+            snprintf(label, sizeof(label), "%s --", kSensorLabels[k]);
+        else
+            snprintf(label, sizeof(label), "%s %u%%%s", kSensorLabels[k], (unsigned)pct,
+                     pct <= ble_sensors::BATTERY_CRITICAL ? "!" : "");
+        const int width = ui::textWidth(font, label);
+        const bool low = pct <= ble_sensors::BATTERY_LOW;
+        if (low) epd_fill_rect({x - 5, y - 14, width + 10, 28}, ui::INK, fb);
+        ui::text(font, x, y + (compact ? 6 : 8), label, fb, EPD_DRAW_ALIGN_LEFT,
+                 low ? ui::PAPER : ui::INK);
+        x += width + (compact ? 18 : 24);
+    }
+}
+
 void ui_render_menu(const MenuInfo& m, uint8_t* fb) {
     const int W = epd_rotated_display_width();
     const int H = epd_rotated_display_height();
@@ -1501,6 +1664,7 @@ void ui_render_menu(const MenuInfo& m, uint8_t* fb) {
         bool inverted;
     };
 
+    const int ns = __builtin_popcount(m.sensorBatteries.connected);
     char startSub[64], sensorSub[64], historySub[64], settingsSub[64];
     if (m.recording) {
         const uint32_t sec = m.rideElapsedS;
@@ -1514,18 +1678,12 @@ void ui_render_menu(const MenuInfo& m, uint8_t* fb) {
         // startRide() refuses without a card; say why the tap does nothing.
         snprintf(startSub, sizeof(startSub), "no SD card · can't record");
     } else {
-        int n = (m.hr ? 1 : 0) + (m.pwr ? 1 : 0) + (m.cad ? 1 : 0) + (m.radar ? 1 : 0) +
-                (m.spd ? 1 : 0);
         snprintf(startSub, sizeof(startSub), "%s · %d sensor%s connected",
-                 m.gpsReady ? "GPS ready" : "waiting for GPS", n,
-                 n == 1 ? "" : "s");
+                 m.gpsReady ? "GPS ready" : "waiting for GPS", ns,
+                 ns == 1 ? "" : "s");
     }
-    // PAIRED DEVICES: the phone this device belongs to (fixed pairing) and
-    // how many sensors are live. The per-sensor HR/Power/Cadence breakdown no
-    // longer fits beside the phone, and the page itself lists each one.
+    // Count physical links so a power meter delivering cadence appears once.
     {
-        const int ns = (m.hr ? 1 : 0) + (m.pwr ? 1 : 0) + (m.cad ? 1 : 0) +
-                       (m.radar ? 1 : 0) + (m.spd ? 1 : 0);
         char phone[48];
         if (m.phonePaired)
             snprintf(phone, sizeof(phone), "Phone: %s",
@@ -1565,7 +1723,9 @@ void ui_render_menu(const MenuInfo& m, uint8_t* fb) {
         char mt[48], ms[64];
         fitText(&Impact_T, rows[i].title, textW, mt, sizeof(mt));
         fitText(&Arial_B, rows[i].subtitle, textW, ms, sizeof(ms));
-        drawListRowText(tx, y, mt, ms, fg, fb);
+        const bool showLevels = i == 2 && ns > 0;
+        drawListRowText(tx, y - (showLevels ? 18 : 0), mt, ms, fg, fb);
+        if (showLevels) menuSensorLevels(m, ns, tx, y + 116, fb);
         drawRowMarker(y, fg, fb);
         if (!rows[i].inverted)
             epd_fill_rect({0, y + ui::ROW_H - ui::RULE, W, ui::RULE}, ui::INK, fb);

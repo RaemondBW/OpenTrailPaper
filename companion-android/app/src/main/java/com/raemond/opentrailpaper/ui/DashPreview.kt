@@ -1,5 +1,6 @@
 package com.raemond.opentrailpaper.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -141,6 +142,8 @@ interface DashFeed {
     fun zone(field: String): Int
     /** Radar targets, metres behind, nearest first. */
     fun radar(): List<Int>
+    fun sensorBatteries(): List<Int> = emptyList()
+    fun lowBattery(field: String): Int? = null
     /** Is there a source for this field right now (the device's dashFieldAvailable)? */
     fun available(field: String): Boolean = true
     /** Fields without a source are left off the page (the device's "Show
@@ -240,7 +243,7 @@ fun DashPreview(
  */
 @Composable
 internal fun Cell(p: Placed, k: Float, live: RideSim?, useMiles: Boolean, feed: DashFeed? = null) {
-    val greyed = p.item.field != "radar" && feed?.greyed(p.item.field) == true
+    val greyed = p.item.field != "radar" && p.item.field != "sensors" && feed?.greyed(p.item.field) == true
     Box(
         Modifier
             .fillMaxSize()
@@ -265,6 +268,8 @@ internal fun Cell(p: Placed, k: Float, live: RideSim?, useMiles: Boolean, feed: 
     ) {
         if (p.item.field == "radar") {
             RadarSample(k, p.h, useMiles, feed?.radar() ?: listOf(52, 118))
+        } else if (p.item.field == "sensors") {
+            SensorTile(p, k, feed)
         } else if (p.hero) {
             Column(
                 Modifier
@@ -290,6 +295,95 @@ internal fun Cell(p: Placed, k: Float, live: RideSim?, useMiles: Boolean, feed: 
                 contentAlignment = Alignment.Center,
             ) {
                 Value(p, k, live, feed)
+            }
+        }
+        if (p.item.field != "sensors") feed?.lowBattery(p.item.field)?.let {
+            val top = if (p.isRadar || (!p.hero && p.w < 210)) 4 else 19
+            BatteryWarning(it, k, Modifier.align(Alignment.TopEnd).offset((-12 * k).dp, (top * k).dp))
+        }
+    }
+}
+
+@Composable
+private fun BatteryWarning(pct: Int, k: Float, modifier: Modifier) {
+    val critical = pct <= 5
+    Canvas(modifier.size((32 * k).dp, (17 * k).dp),
+        contentDescription = if (critical) "Critical sensor battery" else "Low sensor battery") {
+        val scale = size.width / 32
+        fun box(x: Int, y: Int, w: Int, h: Int, color: Color) {
+            drawRect(color, Offset(x * scale, y * scale), androidx.compose.ui.geometry.Size(w * scale, h * scale))
+        }
+        box(0, 0, 28, 17, Color.Black)
+        box(28, 5, 4, 7, Color.Black)
+        if (!critical) {
+            box(2, 2, 24, 13, Color.White)
+            box(4, 4, 5, 9, Color.Black)
+        }
+        val ex = if (critical) 12 else 16
+        val ink = if (critical) Color.White else Color.Black
+        box(ex, 3, 4, 7, ink)
+        box(ex, 11, 4, 3, ink)
+    }
+}
+
+@Composable
+private fun SensorTile(p: Placed, k: Float, feed: DashFeed?) {
+    // Only the layout editor uses samples. With an older device the live
+    // panel has no percentages to show.
+    val levels = feed?.sensorBatteries() ?: listOf(87, 64)
+    val slots = listOf("HR", "PWR", "CAD", "RDR", "SPD").zip(levels).filter { it.second != 254 }
+    val cols = minOf(slots.size, ((p.w - 12) / 90).toInt()).coerceAtLeast(1)
+    val rows = maxOf(1, (slots.size + cols - 1) / cols)
+    val header = if (p.h >= rows * 25 + 50) 36f else 0f
+    val h = (p.h - header - 12) / rows
+    val w = (p.w - 12) / cols
+    val summary = h < 25
+    val visible = if (summary) slots.sortedBy { it.second }.take(1) else slots
+    Column(
+        Modifier.fillMaxSize().clipToBounds().padding(vertical = (6 * k).dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        if (header > 0) {
+            Box(Modifier.fillMaxWidth().height((header * k).dp).padding(start = (16 * k).dp),
+                contentAlignment = Alignment.CenterStart) {
+                Text("SENSORS", style = barlow(((if (p.w >= 210 && p.h >= 130) 20 else 15) * k).sp,
+                    FontWeight.SemiBold).copy(letterSpacing = (2 * k).sp))
+                feed?.lowBattery("sensors")?.let {
+                    BatteryWarning(it, k, Modifier.align(Alignment.CenterEnd).offset((-12 * k).dp))
+                }
+            }
+        }
+        if (visible.isEmpty()) {
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                Text("NO SENSORS", style = barlow((14 * k).sp, FontWeight.Bold))
+            }
+        }
+        visible.chunked(cols).forEach { row ->
+            Row {
+                row.forEach { (name, pct) ->
+                    val value = if (pct > 100) "--" else "$pct%" + if (pct <= 5) "!" else ""
+                    val fg = if (pct <= 20) Color.White else Color.Black
+                    Column(
+                        Modifier.size((w * k).dp, ((if (summary) p.h - 12 else h).coerceAtLeast(1f) * k).dp)
+                            .padding(horizontal = (3 * k).dp, vertical = (2 * k).dp)
+                            .background(if (h < 70 && pct <= 20) Color.Black else Color.Transparent),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        if (h >= 70) {
+                            Text(name, style = barlow((14 * k).sp, FontWeight.Bold), color = fg,
+                                modifier = Modifier.background(if (pct <= 20) Color.Black else Color.Transparent)
+                                    .padding(horizontal = (5 * k).dp))
+                            Text(value, style = condensed((minOf(h - 30, w * .53f) * k).sp, FontWeight.Bold),
+                                maxLines = 1, color = Color.Black)
+                        } else {
+                            val extra = if (summary && slots.size > 1) " +${slots.size - 1}" else ""
+                            Text("$name $value$extra", maxLines = 1, color = fg,
+                                style = barlow(((if (w >= 134 && h >= 32) 20 else 14) * k).sp, FontWeight.Bold))
+                        }
+                    }
+                }
             }
         }
     }
@@ -436,7 +530,7 @@ private fun sized(out: List<Placed>): List<Placed> {
     var labelIdx = 0
 
     for (p in out) {
-        if (p.hero || p.item.field == "radar") continue
+        if (p.hero || p.item.field == "radar" || p.item.field == "sensors") continue
         val availW = p.w - 2 * PAD
         val unitW = unitFor(p.item.field)?.let { UNIT_FACE.perChar * it.length + 6 } ?: 0f
         val valH = p.h - PAD * 2 - LABEL_LADDER[1].ascender - HALF_STEP

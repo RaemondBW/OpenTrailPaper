@@ -654,8 +654,9 @@ int main(int argc, char** argv) {
     menu.sdOk = true;
     menu.rideCount = 42;
     menu.sdFreeMB = 29876;
-    menu.hr = menu.pwr = true;
-    menu.cad = false;
+    menu.sensorBatteries.connected = (1u << ble_sensors::KIND_HR) | (1u << ble_sensors::KIND_POWER);
+    menu.sensorBatteries.pct[ble_sensors::KIND_HR] = 85;
+    menu.sensorBatteries.pct[ble_sensors::KIND_POWER] = 62;
     menu.batteryPercent = 78;
     menu.rideDistanceM = s.distanceM;
     menu.rideElapsedS = s.elapsedS;

@@ -26,6 +26,7 @@ const FieldInfo kFields[DF_COUNT] = {
     {"clock",      "CLOCK"},
     {"routeleft",  "ROUTE LEFT"},
     {"radar",      "RADAR"},
+    {"sensors",    "SENSORS"},
 };
 
 const char* kSizes[DZ_COUNT] = {"small", "medium", "large", "hero"};
@@ -299,7 +300,7 @@ bool dashParsePages(const char* text, DashPages& out) {
             // default rather than dropping the line.
             for (int i = 0; i < 3 && i + 1 < ntok; ++i) {
                 uint8_t f = dashFieldFromId(tok[i + 1], tokLen[i + 1]);
-                if (f < DF_COUNT && f != DF_RADAR) out.mapFields[i] = f;
+                if (f < DF_COUNT && f != DF_RADAR && f != DF_SENSORS) out.mapFields[i] = f;
             }
         } else if (ntok >= 1 && cur.kind == DP_FIELDS &&
                    cur.layout.count < DASH_MAX_ITEMS) {

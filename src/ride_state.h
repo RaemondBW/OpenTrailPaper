@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <ctime>
 #include "radar.h"
+#include "ble_sensors.h"
 
 // The SD card as the UI reports it (ride_recorder::sdCardState()). UNREADABLE
 // is a card that answered but would not mount: exFAT or unformatted, since the
@@ -80,6 +81,7 @@ struct RideState {
     uint16_t powerW = 0xFFFF;      // instantaneous
     uint16_t power3sW = 0xFFFF;    // 3 s rolling average (hero display)
     uint8_t  cadenceRpm = 0xFF;
+    int8_t   cadenceSource = -1;  // BLE kind responsible for this reading
     bool     hrConnected = false;
     bool     powerConnected = false;
     bool     cadenceConnected = false;
@@ -137,6 +139,7 @@ struct RideState {
     bool     deviceMoving = false; // from the accelerometer, independent of GPS
 
     // Battery
+    ble_sensors::BatteryLevels sensorBatteries;
     uint8_t  batteryPercent = 0;
     bool     charging = false;
 

@@ -124,6 +124,7 @@ struct Session {
     uint32_t liveSeq = 0;
     uint32_t lastLiveMs = 0;
     uint32_t mediaVerSeen = 0;
+    bool sensorBatteries = false;
     bool mediaHandler = false;      // phone listed FEATURE_MEDIA_COMMAND_HANDLER
     bool sensorsStreaming = false;
     uint32_t lastSensorPushMs = 0;
@@ -448,6 +449,14 @@ void sendLiveFrame() {
         r.route_active = routeOn;
         r.charging = s.charging;
         r.battery_pct = s.batteryPercent;
+        if (S.sensorBatteries && s.sensorBatteries.connected) {
+            static_assert(sizeof(r.sensor_batteries.bytes) == ble_sensors::KIND_COUNT, "sensor slots");
+            r.cadence_from_power = s.cadenceSource == ble_sensors::KIND_POWER;
+            r.sensor_batteries.size = ble_sensors::KIND_COUNT;
+            for (int k = 0; k < ble_sensors::KIND_COUNT; ++k)
+                r.sensor_batteries.bytes[k] = (s.sensorBatteries.connected & (1u << k))
+                    ? s.sensorBatteries.pct[k] : 254;
+        }
         r.sats = s.satellites;
         r.has_speed_dkmh = true;
         r.speed_dkmh = clampU(s.speedKmh * 10.0, 65535);
@@ -1575,6 +1584,7 @@ constexpr otp_link_Feature kFeatures[] = {
     otp_link_Feature_FEATURE_UNPAIR,
     otp_link_Feature_FEATURE_SEGMENTS,
     otp_link_Feature_FEATURE_SHOW_PAGE,
+    otp_link_Feature_FEATURE_SENSOR_BATTERIES,
 };
 
 // Transfers, scans and queued requests of a session that ended (or an app
@@ -1610,8 +1620,10 @@ void onHello(uint32_t req, const otp_link_Hello& h) {
     S = Session();
     S.epoch = epoch;
     S.txCounter = txCounter;
-    for (pb_size_t i = 0; i < h.features_count; ++i)
+    for (pb_size_t i = 0; i < h.features_count; ++i) {
         if (h.features[i] == otp_link_Feature_FEATURE_MEDIA_COMMAND_HANDLER) S.mediaHandler = true;
+        if (h.features[i] == otp_link_Feature_FEATURE_SENSOR_BATTERIES) S.sensorBatteries = true;
+    }
     S.hello = true;
     helloEpoch = epoch;
     diag::log("link: hello from %s app %s (proto %u, %u feature(s)), MTU %u", platform,

@@ -142,7 +142,7 @@ final class LinkClient {
     /// The features this app handles, listed in Hello.
     static let phoneFeatures: [LinkFeature] = [
         .settings, .wheelSize, .live, .stopwatch, .stopwatchLaps, .routes, .navigation,
-        .phoneLocation, .rides, .logs, .firmwareUpdate, .sensors, .maps, .mapTiles,
+        .phoneLocation, .rides, .logs, .firmwareUpdate, .sensors, .sensorBatteries, .maps, .mapTiles,
         .mapTileVersions, .mapPoi, .mapLayers, .dash, .mesh, .meshRadioConfig, .mediaArt,
         .mediaArtTone, .mediaTrack, .mediaRemote, .workouts, .unpair,
     ]

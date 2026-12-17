@@ -60,6 +60,7 @@ enum Feature {
   FEATURE_UNPAIR = 28;             // Unpair
   FEATURE_SEGMENTS = 29;           // TARGET_SEGMENTS, GetSegments / SegmentsInfo
   FEATURE_SHOW_PAGE = 30;          // ShowPage
+  FEATURE_SENSOR_BATTERIES = 31;   // RideState.sensor_batteries and the sensors dashboard tile
   // Phone-side features (listed in Hello):
   FEATURE_MEDIA_COMMAND_HANDLER = 64;  // phone acts on device MediaCommand pushes (no AMS)
 }
@@ -310,6 +311,12 @@ message RideState {
   // greyed out (true) or left off the page (false). Absent from firmware
   // before it was reported.
   optional bool show_offline = 26;
+  // In kind order (HR, power, cadence/CSC, radar, speed), one byte per link.
+  // 0..100 = %, 254 = disconnected, 255 = connected with no reading.
+  // Omitted when no sensors are connected or the phone lacks the feature.
+  bytes sensor_batteries = 27;
+  // Distinguish pedal cadence from a separate cadence sensor.
+  bool cadence_from_power = 28;
 }
 
 // The device's SD card. A card that answers but won't mount is almost always

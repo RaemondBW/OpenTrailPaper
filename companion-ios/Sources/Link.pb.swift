@@ -168,6 +168,9 @@ nonisolated enum LinkFeature: SwiftProtobuf.Enum, Swift.CaseIterable {
   /// ShowPage
   case showPage // = 30
 
+  /// RideState.sensor_batteries and the sensors dashboard tile
+  case sensorBatteries // = 31
+
   /// Phone-side features (listed in Hello):
   case mediaCommandHandler // = 64
   case UNRECOGNIZED(Int)
@@ -209,6 +212,7 @@ nonisolated enum LinkFeature: SwiftProtobuf.Enum, Swift.CaseIterable {
     case 28: self = .unpair
     case 29: self = .segments
     case 30: self = .showPage
+    case 31: self = .sensorBatteries
     case 64: self = .mediaCommandHandler
     default: self = .UNRECOGNIZED(rawValue)
     }
@@ -247,6 +251,7 @@ nonisolated enum LinkFeature: SwiftProtobuf.Enum, Swift.CaseIterable {
     case .unpair: return 28
     case .segments: return 29
     case .showPage: return 30
+    case .sensorBatteries: return 31
     case .mediaCommandHandler: return 64
     case .UNRECOGNIZED(let i): return i
     }
@@ -285,6 +290,7 @@ nonisolated enum LinkFeature: SwiftProtobuf.Enum, Swift.CaseIterable {
     .unpair,
     .segments,
     .showPage,
+    .sensorBatteries,
     .mediaCommandHandler,
   ]
 
@@ -2240,6 +2246,20 @@ nonisolated struct LinkRideState: @unchecked Sendable {
   /// Clears the value of `showOffline`. Subsequent reads from it will return its default value.
   mutating func clearShowOffline() {_uniqueStorage()._showOffline = nil}
 
+  /// In kind order (HR, power, cadence/CSC, radar, speed), one byte per link.
+  /// 0..100 = %, 254 = disconnected, 255 = connected with no reading.
+  /// Omitted when no sensors are connected or the phone lacks the feature.
+  var sensorBatteries: Data {
+    get {_storage._sensorBatteries}
+    set {_uniqueStorage()._sensorBatteries = newValue}
+  }
+
+  /// Distinguish pedal cadence from a separate cadence sensor.
+  var cadenceFromPower: Bool {
+    get {_storage._cadenceFromPower}
+    set {_uniqueStorage()._cadenceFromPower = newValue}
+  }
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -3785,7 +3805,7 @@ nonisolated extension LinkProtoVersion: SwiftProtobuf._ProtoNameProviding {
 }
 
 nonisolated extension LinkFeature: SwiftProtobuf._ProtoNameProviding {
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0FEATURE_NONE\0\u{1}FEATURE_SETTINGS\0\u{1}FEATURE_WHEEL_SIZE\0\u{1}FEATURE_LIVE\0\u{1}FEATURE_STOPWATCH\0\u{1}FEATURE_STOPWATCH_LAPS\0\u{1}FEATURE_ROUTES\0\u{1}FEATURE_NAVIGATION\0\u{1}FEATURE_PHONE_LOCATION\0\u{1}FEATURE_RIDES\0\u{1}FEATURE_LOGS\0\u{1}FEATURE_FIRMWARE_UPDATE\0\u{1}FEATURE_SENSORS\0\u{1}FEATURE_MAPS\0\u{1}FEATURE_MAP_TILES\0\u{1}FEATURE_MAP_TILE_VERSIONS\0\u{1}FEATURE_MAP_POI\0\u{1}FEATURE_MAP_LAYERS\0\u{1}FEATURE_DASH\0\u{1}FEATURE_MESH\0\u{1}FEATURE_MESH_RADIO_CONFIG\0\u{1}FEATURE_MEDIA_META\0\u{1}FEATURE_MEDIA_ART\0\u{1}FEATURE_MEDIA_ART_TONE\0\u{1}FEATURE_MEDIA_TRACK\0\u{1}FEATURE_MEDIA_REMOTE\0\u{1}FEATURE_WORKOUTS\0\u{1}FEATURE_AGNSS\0\u{1}FEATURE_UNPAIR\0\u{1}FEATURE_SEGMENTS\0\u{1}FEATURE_SHOW_PAGE\0\u{2}\"FEATURE_MEDIA_COMMAND_HANDLER\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0FEATURE_NONE\0\u{1}FEATURE_SETTINGS\0\u{1}FEATURE_WHEEL_SIZE\0\u{1}FEATURE_LIVE\0\u{1}FEATURE_STOPWATCH\0\u{1}FEATURE_STOPWATCH_LAPS\0\u{1}FEATURE_ROUTES\0\u{1}FEATURE_NAVIGATION\0\u{1}FEATURE_PHONE_LOCATION\0\u{1}FEATURE_RIDES\0\u{1}FEATURE_LOGS\0\u{1}FEATURE_FIRMWARE_UPDATE\0\u{1}FEATURE_SENSORS\0\u{1}FEATURE_MAPS\0\u{1}FEATURE_MAP_TILES\0\u{1}FEATURE_MAP_TILE_VERSIONS\0\u{1}FEATURE_MAP_POI\0\u{1}FEATURE_MAP_LAYERS\0\u{1}FEATURE_DASH\0\u{1}FEATURE_MESH\0\u{1}FEATURE_MESH_RADIO_CONFIG\0\u{1}FEATURE_MEDIA_META\0\u{1}FEATURE_MEDIA_ART\0\u{1}FEATURE_MEDIA_ART_TONE\0\u{1}FEATURE_MEDIA_TRACK\0\u{1}FEATURE_MEDIA_REMOTE\0\u{1}FEATURE_WORKOUTS\0\u{1}FEATURE_AGNSS\0\u{1}FEATURE_UNPAIR\0\u{1}FEATURE_SEGMENTS\0\u{1}FEATURE_SHOW_PAGE\0\u{1}FEATURE_SENSOR_BATTERIES\0\u{2}!FEATURE_MEDIA_COMMAND_HANDLER\0")
 }
 
 nonisolated extension LinkPlatform: SwiftProtobuf._ProtoNameProviding {
@@ -5359,7 +5379,7 @@ nonisolated extension LinkLiveFrame: SwiftProtobuf.Message, SwiftProtobuf._Messa
 
 nonisolated extension LinkRideState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".RideState"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}fix\0\u{1}recording\0\u{3}auto_paused\0\u{3}route_active\0\u{1}charging\0\u{3}battery_pct\0\u{1}sats\0\u{3}speed_dkmh\0\u{3}speed_from_wheel\0\u{3}power_w\0\u{3}power3s_w\0\u{3}hr_bpm\0\u{3}cadence_rpm\0\u{3}distance_m\0\u{3}elapsed_s\0\u{3}moving_s\0\u{3}climb_m\0\u{3}grade_dpct\0\u{3}altitude_m\0\u{3}altitude_baro\0\u{3}route_left_m\0\u{3}radar_connected\0\u{3}radar_live\0\u{3}time_valid\0\u{3}sd_card\0\u{3}show_offline\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}fix\0\u{1}recording\0\u{3}auto_paused\0\u{3}route_active\0\u{1}charging\0\u{3}battery_pct\0\u{1}sats\0\u{3}speed_dkmh\0\u{3}speed_from_wheel\0\u{3}power_w\0\u{3}power3s_w\0\u{3}hr_bpm\0\u{3}cadence_rpm\0\u{3}distance_m\0\u{3}elapsed_s\0\u{3}moving_s\0\u{3}climb_m\0\u{3}grade_dpct\0\u{3}altitude_m\0\u{3}altitude_baro\0\u{3}route_left_m\0\u{3}radar_connected\0\u{3}radar_live\0\u{3}time_valid\0\u{3}sd_card\0\u{3}show_offline\0\u{3}sensor_batteries\0\u{3}cadence_from_power\0")
 
   fileprivate class _StorageClass {
     var _fix: Bool = false
@@ -5388,6 +5408,8 @@ nonisolated extension LinkRideState: SwiftProtobuf.Message, SwiftProtobuf._Messa
     var _timeValid: Bool = false
     var _sdCard: LinkSdCard = .unknown
     var _showOffline: Bool? = nil
+    var _sensorBatteries: Data = Data()
+    var _cadenceFromPower: Bool = false
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -5424,6 +5446,8 @@ nonisolated extension LinkRideState: SwiftProtobuf.Message, SwiftProtobuf._Messa
       _timeValid = source._timeValid
       _sdCard = source._sdCard
       _showOffline = source._showOffline
+      _sensorBatteries = source._sensorBatteries
+      _cadenceFromPower = source._cadenceFromPower
     }
   }
 
@@ -5468,6 +5492,8 @@ nonisolated extension LinkRideState: SwiftProtobuf.Message, SwiftProtobuf._Messa
         case 24: try { try decoder.decodeSingularBoolField(value: &_storage._timeValid) }()
         case 25: try { try decoder.decodeSingularEnumField(value: &_storage._sdCard) }()
         case 26: try { try decoder.decodeSingularBoolField(value: &_storage._showOffline) }()
+        case 27: try { try decoder.decodeSingularBytesField(value: &_storage._sensorBatteries) }()
+        case 28: try { try decoder.decodeSingularBoolField(value: &_storage._cadenceFromPower) }()
         default: break
         }
       }
@@ -5558,6 +5584,12 @@ nonisolated extension LinkRideState: SwiftProtobuf.Message, SwiftProtobuf._Messa
       try { if let v = _storage._showOffline {
         try visitor.visitSingularBoolField(value: v, fieldNumber: 26)
       } }()
+      if !_storage._sensorBatteries.isEmpty {
+        try visitor.visitSingularBytesField(value: _storage._sensorBatteries, fieldNumber: 27)
+      }
+      if _storage._cadenceFromPower != false {
+        try visitor.visitSingularBoolField(value: _storage._cadenceFromPower, fieldNumber: 28)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -5593,6 +5625,8 @@ nonisolated extension LinkRideState: SwiftProtobuf.Message, SwiftProtobuf._Messa
         if _storage._timeValid != rhs_storage._timeValid {return false}
         if _storage._sdCard != rhs_storage._sdCard {return false}
         if _storage._showOffline != rhs_storage._showOffline {return false}
+        if _storage._sensorBatteries != rhs_storage._sensorBatteries {return false}
+        if _storage._cadenceFromPower != rhs_storage._cadenceFromPower {return false}
         return true
       }
       if !storagesAreEqual {return false}
