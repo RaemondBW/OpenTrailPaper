@@ -69,8 +69,8 @@ void task(void* arg);
 // Fills KIND_COUNT entries, one per kind, in Kind order.
 void links(Link* out);
 
-// Drop the live link for one kind. The pairing is untouched, so the task will
-// re-hunt and reconnect within seconds — use forget() to make it stick.
+// Drop the live link for one kind. The pairing is untouched, so the next discovery
+// window can reconnect it — use forget() to make it stick.
 // Returns false if that kind wasn't connected.
 bool disconnect(int kind);
 
@@ -92,7 +92,7 @@ void forgetAll();
 bool radioBusy();
 
 // True while any sensor link is up. PM normally holds sleep off; the explicit
-// MAIN_XTAL sensor-sleep profile can release that hold with a per-boot fallback.
+// MAIN_XTAL sensor-sleep profile can release that hold after stable notifications.
 bool anyConnected();
 // Per-boot established-link experiment; PM also requires the retained crystal.
 bool sleepAllowed();

@@ -16,7 +16,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Before
-import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -159,18 +158,12 @@ class SensorsMediaSimTest {
         }
         runFor(5_000)
         assertFalse("a forgotten strap reconnected", sensorState().get("hr_connected").asBoolean)
-        // The FORGET answer itself is stale (see the ignored test below): a
-        // fresh list, as reopening the sheet asks for, has it gone.
+        // Reopening the sheet must also show the strap disconnected.
         ble.refreshSensors()
         waitFor("a fresh list without the strap connected", 5_000) { ble.connectedSensor(1) == null }
     }
 
     /** What the rider sees straight after Forget, without reopening the sheet. */
-    @Ignore(
-        "BUG: the device answers FORGET (src/link.cpp onSensors) before the strap's link has " +
-            "dropped, so the list says it is still connected, and no later list comes with the scan " +
-            "stopped: the Sensors sheet keeps showing a forgotten strap as 'Connected'",
-    )
     @Test
     fun forgottenStrapLeavesTheSheetWithoutARefresh() {
         val ble = connected()
