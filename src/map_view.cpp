@@ -63,6 +63,7 @@ Style styleFor(MapFeatureClass cls, float mpp) {
 // settle-clean flashes exactly them and nothing else. Rebuilt every map render.
 uint8_t* s_ditherMask = nullptr;
 size_t s_ditherMaskSize = 0;
+bool s_collectWater = false;
 
 void ditherMaskReset() {
     size_t sz = (size_t)(epd_width() / 2) * epd_height();
@@ -236,6 +237,12 @@ void thickSegment(float x0, float y0, float x1, float y1, int width,
 
 void drawSegmentStyled(float x0, float y0, float x1, float y1,
                        const Style& st, uint8_t* fb) {
+    // Reject only same-side misses. Preserve crossing strokes and caps.
+    const float pad = st.width * 0.5f + 2;
+    if ((x0 < -pad && x1 < -pad) || (y0 < -pad && y1 < -pad) ||
+        (x0 > epd_rotated_display_width() + pad && x1 > epd_rotated_display_width() + pad) ||
+        (y0 > epd_rotated_display_height() + pad && y1 > epd_rotated_display_height() + pad))
+        return;
     if (st.dither) {
         ditherLine(lroundf(x0), lroundf(y0), lroundf(x1), lroundf(y1), fb);
         return;
@@ -999,6 +1006,15 @@ uint16_t ui_map_layer_bit(int row) {
 
 // Native-fb-aligned mask of the current frame's water/park fills (1 = covered).
 // Null until the first map render. Used by the ghost settle-clean.
+void ui_map_collect_water(bool enabled) {
+    s_collectWater = enabled;
+    if (!enabled && s_ditherMask) {
+        heap_caps_free(s_ditherMask);
+        s_ditherMask = nullptr;
+        s_ditherMaskSize = 0;
+    }
+}
+
 const uint8_t* ui_map_dither_mask() { return s_ditherMask; }
 
 int ui_map_labels_drawn() { return s_labelsDrawn; }
@@ -1018,7 +1034,7 @@ bool ui_render_map_base(const MapScreenData& map, uint8_t* fb, bool (*keepGoing)
     // tier order on top. Rail/transit removed by request.
     // mask=true records the water, so a zoom can scrub exactly that: its dots stay
     // black from frame to frame and show the old roads, and nothing else needs it.
-    ditherMaskReset();
+    if (s_collectWater) ditherMaskReset();
     memset(s_parkGrid, 0, sizeof(s_parkGrid));
     for (int i = 0; i < map.parkCount; ++i) {
         if (cancelled(i)) return false;
@@ -1026,7 +1042,7 @@ bool ui_render_map_base(const MapScreenData& map, uint8_t* fb, bool (*keepGoing)
     }
     for (int i = 0; i < map.waterCount; ++i) {
         if (cancelled(i)) return false;
-        fillDitheredPolygon(map.water[i].pts, map.water[i].pointCount, fb, FILL_DOTS, true);
+        fillDitheredPolygon(map.water[i].pts, map.water[i].pointCount, fb, FILL_DOTS, s_collectWater);
     }
     // Park casings: every way's white border goes down before any road or bike
     // band, so a casing never cuts into another road at a junction and a route

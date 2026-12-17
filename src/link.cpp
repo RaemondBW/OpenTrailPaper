@@ -11,6 +11,7 @@
 //                     (session, upload, download, deferred) is its alone.
 //   any task          push()/pushMediaCommand() set atomics for it.
 
+#include "task_events.h"
 #include "link.h"
 
 #include <Arduino.h>
@@ -2023,6 +2024,7 @@ class RxCb : public NimBLECharacteristicCallbacks {
         memcpy(slot, &e, 4);
         memcpy((uint8_t*)slot + 4, rxAsm.buf, rxAsm.len);
         xRingbufferSendComplete(rxRing, slot);
+        events::link().post();
     }
 };
 
@@ -2066,11 +2068,13 @@ void begin(NimBLEServer* server, uint32_t rxProperties) {
 void onAdmitted() {
     link_reasm_reset(&rxAsm);
     connEpoch.fetch_add(1);
+    events::link().post();
 }
 
 void onDisconnected() {
     link_reasm_reset(&rxAsm);
     connEpoch.fetch_add(1);
+    events::link().post();
 }
 
 bool active() {
@@ -2078,9 +2082,9 @@ bool active() {
     return e != 0 && e == connEpoch.load() && ble_shared::phoneAdmitted();
 }
 
-void push(uint32_t what) { pushMask.fetch_or(what); }
+void push(uint32_t what) { pushMask.fetch_or(what); events::link().post(); }
 
-void pushMediaCommand(uint8_t cmd) { pendingMediaCmd = cmd; }
+void pushMediaCommand(uint8_t cmd) { pendingMediaCmd = cmd; events::link().post(); }
 
 void task(void*) {
     for (;;) {
@@ -2089,10 +2093,32 @@ void task(void*) {
             continue;
         }
         syncEpoch();
-        // Wait for a request, or not at all while a download has a window
-        // open. 20 ms keeps live frames and pushes prompt otherwise.
+        // A ring item, epoch change or local push leaves a wake token.
+        // ACKs use the same signal. A ride stop or USB release wakes
+        // deferred SD work, even after its phone has disconnected.
+        if (!downloadCanSend()) {
+            TickType_t ticks = portMAX_DELAY;
+            if (S.hello || up.active || dl.active || deferredCount) {
+                uint32_t ms = 1000;
+                if (deferredCount && ble_shared::sdFree()) ms = 0;
+                const uint32_t now = millis();
+                if (S.topics) events::limitWait(ms, now - S.lastLiveMs, LIVE_PERIOD_MS);
+                if (dl.active) events::limitWait(ms, now - dl.lastAckMs, DOWNLOAD_ACK_TIMEOUT_MS + 1);
+                if (up.receiving) events::limitWait(ms, now - up.lastDataMs, UPLOAD_STALL_MS + 1);
+                if (S.sensorsStreaming)
+                    events::limitWait(ms, now - S.lastSensorPushMs, SENSOR_PUSH_MS + 1);
+                if (workout_service::running())
+                    events::limitWait(ms, now - S.lastWorkoutPushMs, 1001);
+                const uint32_t track = media::amsTrackVersion();
+                if (track && track != S.trackVerSent)
+                    events::limitWait(ms, now - media::amsTrackChangedMs(), 300);
+                ticks = pdMS_TO_TICKS(ms);
+            }
+            events::link().wait(ticks);
+        }
+        syncEpoch();
         size_t n = 0;
-        void* item = xRingbufferReceive(rxRing, &n, downloadCanSend() ? 0 : pdMS_TO_TICKS(20));
+        void* item = xRingbufferReceive(rxRing, &n, 0);
         while (item) {
             handleItem((const uint8_t*)item, n);
             vRingbufferReturnItem(rxRing, item);

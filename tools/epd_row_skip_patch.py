@@ -49,10 +49,10 @@ ROW = ('        ' + MARKER + ': a row of floats after one, the gate stepped on a
        '          otp_skip_us += esp_timer_get_time() - otp_t0;\n'
        '          continue;\n'
        '        }\n'
-       '        const int64_t otp_row_t0 = esp_timer_get_time();\n')
+       '        const int64_t otp_row_t0 = _config.skip_float_rows ? esp_timer_get_time() : 0;\n')
 
 SENT_ANCHOR = '        sendRow(row == 0, false, false);\n'
-SENT = ('        {  ' + MARKER + '\n'
+SENT = ('        if (_config.skip_float_rows) {  ' + MARKER + '\n'
         '          const int64_t otp_us = esp_timer_get_time() - otp_row_t0;\n'
         '          otp_floats = dec_nsweeps[row] == 0;\n'
         '          otp_rows++;\n'
@@ -86,6 +86,12 @@ def patched(header, source):
         if (header.count(MARKER) != 2 or source.count(MARKER) != 4
                 or 'otp_skipped++' not in source):
             raise ValueError('Incomplete row skip patch; restore the pinned dependency')
+        # Upgrade the original always-timed instrumentation in existing libdeps.
+        source = source.replace('const int64_t otp_row_t0 = esp_timer_get_time();',
+                                'const int64_t otp_row_t0 = _config.skip_float_rows ? esp_timer_get_time() : 0;')
+        source = source.replace('        {  ' + MARKER, '        if (_config.skip_float_rows) {  ' + MARKER)
+        if SENT not in source or ROW not in source:
+            raise ValueError('Unexpected row timing patch')
         return header, source
     header = _insert(header, FIELD_ANCHOR, FIELD, before=False)
     header = _insert(header, SETTER_ANCHOR, SETTER, before=False)

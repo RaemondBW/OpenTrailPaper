@@ -19,3 +19,4 @@ class SerialStub {
     void println(const char* = "") {}
 };
 static SerialStub Serial;
+inline void vTaskDelay(unsigned long) {}

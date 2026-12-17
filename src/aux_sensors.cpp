@@ -265,11 +265,16 @@ float seaLevelPa() { return seaLevel; }
 bool seaLevelCalibrated() { return seaLevelFromDem; }
 
 void task(void*) {
+    // Qwiic supplies I2C only. Keep the accelerometer's 5 Hz motion
+    // window, but avoid five identical pressure and heading reads at rest.
+    uint32_t lastSlow = millis() - 1000;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(200));        // 5 Hz
+        vTaskDelay(pdMS_TO_TICKS(accOk ? 200 : 1000));
         RideState s = g_state.snapshot();
+        const bool sample = s.deviceMoving || s.speedKmh > 0.5f || millis() - lastSlow >= 1000;
+        if (sample) lastSlow = millis();
 
-        if (baroOk) {
+        if (baroOk && sample) {
             float pa = 0, tc = 0;
             if (baroRead(pa, tc)) {
                 // Re-reference against the map's elevation grid. The DEM knows
@@ -306,7 +311,7 @@ void task(void*) {
             g_state.with([&](RideState& st) { st.deviceMoving = movement.moving; });
         }
 
-        if (magOk && haveAcc) {
+        if (magOk && haveAcc && (sample || movement.moving || !magCal.ready())) {
             float mx = 0, my = 0, mz = 0;
             if (magRead(mx, my, mz)) {
                 magCal.observe(mx, my, mz);

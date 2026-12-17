@@ -1,3 +1,5 @@
+#include <atomic>
+#include "task_events.h"
 #include "ride_recorder.h"
 
 #include <Arduino.h>
@@ -40,7 +42,7 @@ char ridePath[48];
 // fit.isOpen(): the FIT handle lives on an SPI bus shared with the map store,
 // the diag log and USB mass storage, and a ride must outlive any trouble down
 // there. Only startRide()/stopRide() move this.
-bool rideActive = false;
+std::atomic<bool> rideActive{false};
 bool loggedFileLost = false;   // so a lost handle logs once, not once a second
 // A ride file write came up short (FitWriter::writeFailed): noticed once, and
 // whether it was the card filling up, which the rider is told about.
@@ -795,6 +797,8 @@ void startRide() {
         st.climbedM = 0;
         st.gradeValid = false;
     });
+    events::recorder().post();
+    events::sensors().post();
     diag::log("ride start -> %s", ridePath);
     noteWriteFailure();   // a card already full fails the very first bytes
 }
@@ -802,6 +806,7 @@ void startRide() {
 void stopRide(bool save) {
     if (!rideActive) return;
     rideActive = false;
+    events::sensors().post();
     RideState s = g_state.snapshot();
     // Wall-clock fallback is timer PLUS paused time — the timer alone stopped
     // tracking the clock the first time the ride auto-paused.
@@ -813,6 +818,8 @@ void stopRide(bool save) {
                                    sm.avgHrBpm, (float)climbedM});
     if (!save) SD.remove(ridePath);
     sdUnlock();
+    events::link().post();
+    events::server().post();
     noteWriteFailure();   // the closing writes can be the ones that don't fit
     const char* why = cardFull ? "SD card full"
                     : fit.writeFailed() ? "SD write failed" : "ride file lost";
@@ -1018,6 +1025,8 @@ void resolveRecovery(RecoveryAction action) {
                 st.climbedM = (float)climbedM;
                 st.gradeValid = false;
             });
+            events::recorder().post();
+            events::sensors().post();
             diag::log("ride continued after reset: %s (%.2f km, %lu s)",
                       ridePath, distanceM / 1000.0, (unsigned long)timerS);
             return;
@@ -1159,6 +1168,7 @@ uint32_t sdFreeMB() {
 
 void task(void*) {
     for (;;) {
+        while (!rideActive) events::recorder().wait(portMAX_DELAY);
         vTaskDelay(pdMS_TO_TICKS(RECORD_INTERVAL_MS));
         // Never write while a host computer owns the SD over USB.
         if (!rideActive || usb_storage::hostActive()) continue;

@@ -1,3 +1,4 @@
+#include "task_events.h"
 #include "dash_config.h"
 
 #include <Arduino.h>
@@ -71,6 +72,8 @@ void begin() {
     if (dashParsePages(text, parsed)) {
         g_pages = parsed;
         g_version = g_version + 1;
+        events::link().post();
+        events::ui().post();
         diag::log("dash: layout loaded (%d page%s, %d fields on page 1)",
                   parsed.count, parsed.count == 1 ? "" : "s",
                   parsed.pages[0].layout.count);
@@ -121,6 +124,8 @@ bool applyText(const char* text, const char** reason) {
     // save means the file still holds the previous layout — which is reported.
     g_pages = parsed;
     g_version = g_version + 1;
+    events::link().post();
+    events::ui().post();
     if (!writeFile(text)) {
         if (reason) *reason = kWriteFailed;
         return false;
