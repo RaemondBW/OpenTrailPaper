@@ -27,6 +27,55 @@ constexpr int64_t QUIET_US = 10000;
 constexpr int64_t QUIET_US = 50000;
 #endif
 
+#ifdef OTP_GPS_PREWAKE
+// At 115200 baud the first byte can be gone before the CPU wakes on RX.
+// Learn the first UART batch of a 1 Hz burst, not the time of the last
+// sentence. The GPS task's timed wait wakes the CPU before the next one.
+// All access under mux. A missing burst expires without periodic polling.
+DRAM_ATTR int64_t previousBatch = -1, burstStart = -1, expected = 0;
+constexpr int32_t MIN_LEAD = 40000, MAX_LEAD = 120000;
+DRAM_ATTR int32_t lead = MIN_LEAD, late = 60000;
+DRAM_ATTR uint32_t steady = 0, misses = 0, predictions = 0, resyncs = 0;
+DRAM_ATTR int32_t lastError = 0;
+
+void noteBatch(int64_t now) {
+    if (previousBatch < 0 || now - previousBatch > 400000) {
+        int64_t period = now - burstStart;
+        // Tolerate a missed epoch. An unrelated reply or a receiver restart
+        // must not arm an indefinitely repeating timer.
+        int64_t error = period - (period > 1500000 ? 2000000 : 1000000);
+        if (burstStart >= 0 && error >= -120000 && error <= 120000) {
+            if (expected) {
+                ++predictions;
+                if (now < expected - lead || now >= expected + late) ++misses;
+            }
+            lastError = (int32_t)error;
+            // Leave room for FIFO batching and scheduler latency. A late
+            // batch can be followed by an equally early return to phase.
+            int32_t margin = (lastError < 0 ? -lastError : lastError) + 20000;
+            if (margin > lead) {
+                lead = margin > MAX_LEAD ? MAX_LEAD : margin;
+                steady = 0;
+            } else if (lead == MIN_LEAD || margin > lead - 5000 || period > 1500000) {
+                steady = 0;
+            } else if (++steady >= 60) {
+                lead -= 5000;
+                if (lead < MIN_LEAD) lead = MIN_LEAD;
+                steady = 0;
+            }
+            late = lead > 60000 ? lead : 60000;
+            expected = now + 1000000;
+        } else {
+            if (burstStart >= 0) ++resyncs;
+            expected = 0;
+            steady = 0;
+        }
+        burstStart = now;
+    }
+    previousBatch = now;
+}
+#endif
+
 bool IRAM_ATTR rxActive() {
     return !(GPIO.in1.val & (1UL << (BOARD_GPS_RXD - 32))) ||
            UART2.status.rxfifo_cnt || UART2.fsm_status.st_urx_out;
@@ -50,6 +99,17 @@ void gps_rx_guard::begin() {
         diag::log("gps RX guard: setup FAILED %s; sleep held off", esp_err_to_name(err));
         return;
     }
+#ifdef OTP_GPS_PREWAKE
+    portENTER_CRITICAL(&mux);
+    previousBatch = burstStart = -1;
+    expected = 0;
+    lead = MIN_LEAD;
+    late = 60000;
+    steady = misses = predictions = resyncs = 0;
+    lastError = 0;
+    portEXIT_CRITICAL(&mux);
+    diag::log("gps RX guard: adaptive prewake 40-120ms before learned 1Hz burst");
+#endif
     ready = true;
     diag::log("gps RX guard: GPIO%d low-level wake; hold through RX + %lums quiet; UART2 XTAL required", BOARD_GPS_RXD, (unsigned long)(QUIET_US / 1000));
 }
@@ -59,6 +119,12 @@ bool IRAM_ATTR gps_rx_guard::beforeSleep() {
     portENTER_CRITICAL(&mux);
     if (rxActive()) holdLocked();
     bool active = held;
+#ifdef OTP_GPS_PREWAKE
+    if (expected) {
+        int64_t now = esp_timer_get_time();
+        active |= now >= expected - lead && now < expected + late;
+    }
+#endif
     if (active) ++deferred;
     portEXIT_CRITICAL(&mux);
     return !active;
@@ -74,6 +140,25 @@ void IRAM_ATTR gps_rx_guard::afterSleep() {
     if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO || rxActive()) holdLocked();
     portEXIT_CRITICAL(&mux);
 }
+void gps_rx_guard::onReceive() {
+#ifdef OTP_GPS_PREWAKE
+    // Arduino has already moved bytes out of the FIFO. Keep the guard
+    // through the handoff to the parser even if the UART now looks idle.
+    portENTER_CRITICAL(&mux);
+    holdLocked();
+    noteBatch(lastActivity);
+    portEXIT_CRITICAL(&mux);
+#endif
+}
+void gps_rx_guard::widenLead() {
+#ifdef OTP_GPS_PREWAKE
+    portENTER_CRITICAL(&mux);
+    lead = lead > MAX_LEAD - 20000 ? MAX_LEAD : lead + 20000;
+    late = lead > 60000 ? lead : 60000;
+    steady = 0;
+    portEXIT_CRITICAL(&mux);
+#endif
+}
 void gps_rx_guard::tick(bool receivedBytes) {
     if (!ready) return;
     portENTER_CRITICAL(&mux);
@@ -85,20 +170,39 @@ void gps_rx_guard::tick(bool receivedBytes) {
 }
 uint32_t gps_rx_guard::waitMs() {
     portENTER_CRITICAL(&mux);
-    bool active = held;
+    uint32_t ms = held ? QUIET_US / 1000 : 1000;
+#ifdef OTP_GPS_PREWAKE
+    if (expected) {
+        int64_t now = esp_timer_get_time();
+        int64_t left = expected - lead - now;
+        if (left <= 0) left = expected + late - now;
+        if (left > 0 && left < ms * 1000LL) ms = (left + 999) / 1000;
+    }
+#endif
     portEXIT_CRITICAL(&mux);
-    return active ? QUIET_US / 1000 : 1000;
+    return ms;
 }
 void gps_rx_guard::report() {
     portENTER_CRITICAL(&mux);
     bool isHeld = held; uint32_t a = starts, d = deferred, r = releases;
+#ifdef OTP_GPS_PREWAKE
+    int32_t early = lead, err = lastError;
+    uint32_t n = predictions, outside = misses, resets = resyncs;
+    bool armed = expected && esp_timer_get_time() < expected + late;
+#endif
     portEXIT_CRITICAL(&mux);
+#ifdef OTP_GPS_PREWAKE
+    diag::log("gps prewake: armed=%d lead_us=%ld last_jitter_us=%ld predicted=%lu outside=%lu resync=%lu",
+              armed, (long)early, (long)err, (unsigned long)n, (unsigned long)outside, (unsigned long)resets);
+#endif
     diag::log("gps RX guard: ready=%d held=%d bursts=%lu deferred=%lu releases=%lu fifo=%u rx_fsm=%u",
               ready, isHeld, (unsigned long)a, (unsigned long)d, (unsigned long)r,
               UART2.status.rxfifo_cnt, UART2.fsm_status.st_urx_out);
 }
 #else
 void gps_rx_guard::begin() {}
+void gps_rx_guard::onReceive() {}
+void gps_rx_guard::widenLead() {}
 void gps_rx_guard::tick(bool) {}
 bool gps_rx_guard::beforeSleep() { return true; }
 void gps_rx_guard::afterSleep() {}

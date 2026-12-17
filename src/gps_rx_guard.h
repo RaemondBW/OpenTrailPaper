@@ -2,6 +2,8 @@
 #include <stdint.h>
 namespace gps_rx_guard {
 void begin();
+void onReceive();  // Arduino UART event task, before parser scheduling
+void widenLead();
 void tick(bool receivedBytes);
 // Called only by the IRAM light-sleep wrapper, with interrupts potentially off.
 bool beforeSleep();
