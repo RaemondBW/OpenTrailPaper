@@ -66,9 +66,14 @@
       even with the phone locked. Background sharing stops when the device has a stable fix,
       recording ends, a pause lasts two minutes, or the connection or ride updates stop.
       You can turn this off in the app’s Settings.</p>
-    <p>On Android, if you leave the app while your head unit is recording a ride, the app keeps sending your position to
-      the device over Bluetooth through a service that shows a visible, persistent notification; it stops when the ride
-      stops or you dismiss it. On Android versions before 12, the system also requires the location permission to scan
+    <p>On Android, Ride GPS in the background is optional. With precise location allowed
+      while using the app, connect before locking your phone. A foreground service stays
+      ready for up to 15 minutes before a ride and during recording. With the app hidden,
+      it requests location only when the connected head unit is recording and needs GPS
+      assistance. Sharing stops after a stable fix, two minutes of auto-pause, ride end,
+      disconnection or loss of ride updates. If notifications are allowed, the notification
+      shows when GPS is ready or sharing. You can switch this feature off in Settings.</p>
+    <p>On Android versions before 12, the system also requires the location permission to scan
       for Bluetooth devices — it is not used to determine your location there.</p>
     <p>Your location is processed on your phone and sent over Bluetooth to your own head unit. It is not sent to us, and
       we have no servers that could receive it.</p>

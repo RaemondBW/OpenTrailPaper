@@ -23,9 +23,8 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
-    <!-- Only while a ride is recording: then the pocketed phone stays a seed and
-         a backup track for the head unit, which is exactly what Android wants a
-         location-typed foreground service for. -->
+    <!-- Opt-in location service prepared while connected and visible.
+         Only a recording without a fix requests GPS with the screen off. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

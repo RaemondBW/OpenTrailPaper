@@ -5,79 +5,95 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import com.raemond.opentrailpaper.R
 import com.raemond.opentrailpaper.ui.MainActivity
 
-/**
- * Keeps the process alive, and location flowing, while the head unit is
- * recording a ride.
- *
- * This is the Android half of what iOS gets from
- * `allowsBackgroundLocationUpdates`: with the screen off Android will only keep
- * delivering fixes to a location-typed foreground service, and the phone's fixes
- * are the head unit's fallback track whenever its own receiver has nothing. It
- * runs ONLY while a ride is recording — the same gate iOS uses, and for the same
- * reason: a phone tracking in the background while nothing is happening is pure
- * battery cost.
- *
- * The service holds no state of its own; [BleManager] owns the location listener
- * and starts and stops this as the device's recording flag changes.
- */
+/** Prepared by a visible activity. Only BleManager registers location listeners. */
 class RideLocationService : Service() {
+    interface Host { val ble: BleManager }
+    private val ble get() = (application as Host).ble
+    private var sharing = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val channelId = "ride-recording"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java)
-            if (manager.getNotificationChannel(channelId) == null) {
-                manager.createNotificationChannel(
-                    NotificationChannel(
-                        channelId,
-                        getString(R.string.ride_service_channel),
-                        NotificationManager.IMPORTANCE_LOW,
-                    ),
-                )
+        if (!ble.rideServiceRequested) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        val notification = notification(this, R.string.ride_service_ready, true)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+            } else {
+                startForeground(ID, notification)
             }
+        } catch (e: RuntimeException) {
+            // Android may revoke the while-in-use grant during the handoff.
+            Log.w("RideGPS", "Location service unavailable", e)
+            ble.rideServiceFailed()
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
-
-        val open = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-
-        val notification: Notification =
-            Notification.Builder(this, channelId)
-                .setContentTitle(getString(R.string.ride_service_title))
-                .setContentText(getString(R.string.ride_service_text))
-                .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setContentIntent(open)
-                .setOngoing(true)
-                .build()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-        // The ride ends when the device says it ends, not when the system feels
-        // like restarting us — a redelivered start with no ride running would
-        // put a "recording" notification over nothing.
+        sharing = false
+        ble.rideServiceStarted(this)
         return START_NOT_STICKY
     }
 
-    private companion object {
-        const val NOTIFICATION_ID = 42
+    fun showSharing(active: Boolean) {
+        if (sharing == active) return
+        sharing = active
+        val label = if (active) R.string.ride_service_text else R.string.ride_service_ready
+        val manager = getSystemService(NotificationManager::class.java)
+        if (manager.areNotificationsEnabled()) manager.notify(ID, notification(this, label, true))
+    }
+
+    override fun onDestroy() {
+        ble.rideServiceStopped(this)
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val ID = 42
+        private const val PROMPT = 43
+        private const val CHANNEL = "ride-recording"
+
+        /** When the link first appears with the screen locked, offer a user-initiated start. */
+        fun prompt(context: Context, show: Boolean) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (!show) manager.cancel(PROMPT)
+            else if (manager.areNotificationsEnabled()) {
+                manager.notify(PROMPT, notification(context, R.string.ride_service_open, false))
+            }
+        }
+
+        private fun notification(context: Context, label: Int, ongoing: Boolean): Notification {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (manager.getNotificationChannel(CHANNEL) == null) {
+                manager.createNotificationChannel(
+                    NotificationChannel(CHANNEL, context.getString(R.string.ride_service_channel),
+                        NotificationManager.IMPORTANCE_LOW),
+                )
+            }
+            val open = PendingIntent.getActivity(
+                context, 0, Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            return Notification.Builder(context, CHANNEL)
+                .setContentTitle(context.getString(R.string.ride_service_title))
+                .setContentText(context.getString(label))
+                .setSmallIcon(R.drawable.ic_launcher_monochrome)
+                .setContentIntent(open)
+                .setOnlyAlertOnce(true)
+                .setOngoing(ongoing)
+                .setAutoCancel(!ongoing)
+                .build()
+        }
     }
 }

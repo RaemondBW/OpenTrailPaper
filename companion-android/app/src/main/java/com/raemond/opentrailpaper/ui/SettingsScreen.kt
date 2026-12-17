@@ -1149,6 +1149,25 @@ private fun PermissionsCard(ble: BleManager, host: HostActions) {
             onAsk = host.requestLocation,
         )
 
+        if (ble.locationAuthorized || ble.backgroundRideGps) {
+            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Palette.hairline)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Ride GPS in the background", style = barlow(15.sp, FontWeight.Bold),
+                    color = Palette.ink, modifier = Modifier.weight(1f))
+                EinkSwitch(checked = ble.backgroundRideGps, onCheckedChange = ble::enableBackgroundRideGps)
+            }
+            Text(
+                when {
+                    !ble.locationAuthorized -> "Allow precise location to use backup GPS."
+                    ble.rideServiceUnavailable -> "Check that phone location is on, then turn this switch off and on again."
+                    else -> "Connect before locking your phone. Start your ride within 15 minutes. " +
+                        "Your device can request GPS while recording without a fix. Sharing stops when " +
+                        "its GPS is stable, after two minutes paused, or when the ride or connection ends."
+                },
+                style = barlow(12.sp), color = Palette.muted,
+            )
+        }
+
         // Only offered when Settings can actually change something — a restricted
         // permission or a switched-off radio is not fixable there, and offering
         // the button anyway would send the user somewhere that can't help.
