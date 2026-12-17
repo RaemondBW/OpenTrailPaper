@@ -3,12 +3,16 @@ import UIKit
 
 @main
 struct BikeGPSCompanionApp: App {
-    @StateObject private var ble = BLEManager()
+    @StateObject private var ble: BLEManager
     @StateObject private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
         SyncAccounts.configureAppCheck()
+        // A Bluetooth restoration launch may have no visible window.
+        // Recreate the central now, before SwiftUI needs the root view.
+        let manager = BLEManager()
+        _ble = StateObject(wrappedValue: manager)
         // Up before any transfer: it ends Live Activities a killed run left
         // behind, and watches for the app leaving the foreground.
         TransferCenter.shared.runDemoIfRequested()

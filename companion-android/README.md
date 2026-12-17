@@ -94,10 +94,9 @@ platforms do.
   read, write and descriptor write goes through a serialized queue
   (`ble/GattQueue.kt`). The transfer pumps hand it a whole payload and let it
   drain — the queue *is* the flow control.
-- **Background location.** iOS toggles `allowsBackgroundLocationUpdates` while a
-  ride records. Android needs a location-typed foreground service for the same
-  thing, so `ble/RideLocationService.kt` runs — and only runs — while the device
-  reports that it is recording.
+- **Background location.** Android prepares a location foreground service
+  while the app is visible and connected. Only a fresh ride report from the
+  authenticated device can start background GPS. See [Ride GPS](#ride-gps).
 - **Mesh channel QR codes.** iOS draws them with CoreImage and reads them with
   AVFoundation, both in the OS. Android's equivalents are in Play Services (ML
   Kit), which this app does not depend on for the same reason it does not use
@@ -105,6 +104,30 @@ platforms do.
   **CameraX** supplying the frames. The camera is bound to the scanner's own
   lifecycle, so it runs only while that sheet is open, and the permission is
   optional: the invite link can be pasted instead.
+
+## Ride GPS
+
+Grant precise location **while using the app**, then turn on **Settings →
+Permissions → Ride GPS in the background**. Allow notifications to see when
+the service is ready or sharing. The switch defaults to off.
+
+Connect while the app is visible. Lock your phone and start recording on the
+head unit within 15 minutes. Waiting for the ride with the phone locked uses
+no location listener. If a device first connects after the app is hidden or
+standby has expired, tap the backup GPS notification or reopen the app when
+connected. Android [restricts location service starts from the background](https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start).
+
+During recording the device can request a backup fix when its own receiver
+has none. Location updates stop after eight seconds of stable device GPS or
+two minutes of reported auto-pause. The service remains ready for a dropout
+or resume. Ending the ride in the background, disconnecting or losing status
+for 20 seconds ends the service. With the app visible, a separate foreground
+warm start can help the device before recording.
+
+To verify on hardware, lock the phone before starting a ride on a device
+that lacks a fix. Confirm `rec: position source -> PHONE` in the device log,
+then `rec: position source -> device GPS` when the receiver locks. Check
+that the notification goes back to idle and disappears at ride end.
 
 ## Long transfers in the background
 

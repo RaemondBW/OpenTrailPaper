@@ -58,6 +58,7 @@ struct SettingsSnapshot: Equatable {
     var bluetoothPermission: PermissionState
     var bluetoothPoweredOn: Bool
     var locationPermission: PermissionState
+    var backgroundGPS, alwaysLocation, preciseLocation: Bool
     var settingsCache: DeviceSettingsCache
     var settingsSyncNote: String?
     var ftpWatts: Int, tzMinutes: Int, backlight: Int
@@ -82,6 +83,8 @@ struct SettingsSnapshot: Equatable {
         pairedDeviceId = b.pairedDeviceId; pairedDeviceName = b.pairedDeviceName
         bluetoothPermission = b.bluetoothPermission; bluetoothPoweredOn = b.bluetoothPoweredOn
         locationPermission = b.locationPermission
+        backgroundGPS = b.backgroundGPS; alwaysLocation = b.alwaysLocation
+        preciseLocation = b.preciseLocation
         settingsCache = b.settingsCache; settingsSyncNote = b.settingsSyncNote
         ftpWatts = b.ftpWatts; tzMinutes = b.tzMinutes; backlight = b.backlight
         clock24h = b.clock24h; usbDrive = b.usbDrive; wheelCircMm = b.wheelCircMm
@@ -453,10 +456,24 @@ struct SettingsView: View, Equatable {
                     symbol: "location.fill",
                     name: "Location",
                     state: ble.locationPermission,
-                    granted: "Allowed while you're using the app.",
+                    granted: ble.alwaysLocation ? "Always allowed by iOS." : "Allowed while using the app.",
                     missing: "The app still works: you lose your position on the map, the GPS warm-start that helps the device lock on faster, and the backup fix when it can't see the sky.",
                     ask: { ble.requestLocationPermission() })
 
+                if ble.locationPermission.isGranted {
+                    Divider().overlay(Palette.hairline)
+                    Toggle("Ride GPS in the background", isOn: Binding(
+                        get: { ble.backgroundGPS }, set: { ble.setBackgroundGPS($0) }))
+                        .font(BarlowFont.text(15, .semibold))
+                    Text("When your connected OpenTrailPaper records a ride without a GPS fix, it can use this iPhone’s location with the screen locked. Sharing stops once the device has a stable fix, the ride ends or the device disconnects.")
+                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if ble.backgroundGPS && (!ble.alwaysLocation || !ble.preciseLocation) {
+                        Text("In iPhone Settings, choose Location › Always and turn on Precise Location for a usable backup track.")
+                            .font(.system(size: 12)).foregroundStyle(Palette.accent)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 if needsPermissionFix {
                     PrimaryButton(title: "Open Settings", systemImage: "arrow.up.forward.app",
                                   enabled: true) { openAppSettings() }
@@ -471,7 +488,8 @@ struct SettingsView: View, Equatable {
     /// permission or a switched-off radio is not fixable there, and offering the
     /// button anyway would send the user somewhere that can't help.
     private var needsPermissionFix: Bool {
-        ble.bluetoothPermission.fixableInSettings || ble.locationPermission.fixableInSettings
+        ble.bluetoothPermission.fixableInSettings || ble.locationPermission.fixableInSettings ||
+            (ble.locationPermission.isGranted && ble.backgroundGPS && (!ble.alwaysLocation || !ble.preciseLocation))
     }
 
     private func permissionRow(symbol: String, name: String, state: PermissionState,

@@ -53,6 +53,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Scans a Meshtastic channel QR code so you can join someone's private mesh channel. The camera is only used while that scanner is open.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>When you enable background ride GPS, your connected OpenTrailPaper can request your position while recording without a GPS fix, even with your phone locked. Sharing stops when GPS is stable, recording stops or the device disconnects.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Shows your position on the map and sends it to your OpenTrailPaper to warm-start its GPS and act as a backup location when the device has no fix.</string>
 	<key>UIAppFonts</key>

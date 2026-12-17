@@ -1,8 +1,10 @@
 <resources>
     <string name="app_name">OpenTrailPaper</string>
     <string name="ride_service_channel">Ride recording</string>
-    <string name="ride_service_title">Ride in progress</string>
-    <string name="ride_service_text">Sending your position to the head unit as a backup fix.</string>
+    <string name="ride_service_title">OpenTrailPaper ride GPS</string>
+    <string name="ride_service_ready">Connected and ready for backup GPS.</string>
+    <string name="ride_service_open">Your device needs GPS. Tap to start sharing for this ride.</string>
+    <string name="ride_service_text">Your device has requested backup GPS.</string>
     <string name="transfer_channel">Transfers</string>
     <string name="transfer_channel_description">Progress of ride downloads, firmware updates, map and route sends, and uploads.</string>
 </resources>
