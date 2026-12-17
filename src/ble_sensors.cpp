@@ -47,6 +47,10 @@ struct Sensor {
     bool found = false;      // discovered by scan, awaiting connect
     std::atomic<bool> connected{false};
     uint32_t connectedAtMs = 0;
+    // Sensor task only. Read-only Battery Services share the existing task
+    // wakeup. A notifying peripheral requires no periodic transactions.
+    bool pollBattery = false;
+    uint32_t batteryReadMs = 0;
     NimBLEClient* client = nullptr;
     // Speed & Cadence links only: what this device measures. From the CSC
     // Feature characteristic when it could be read (featureKnown), else learned
@@ -170,8 +174,6 @@ struct CrankState {
     bool primed = false;
 };
 CrankState crankFromPower;
-// Protected by the ride-state mutex. A disconnect only clears its own data.
-int cadenceSource = -1;
 CrankState crankFromCsc[KIND_COUNT];   // per CSC link (Cadence / Speed slots)
 wheel_speed::Estimator wheelEst[KIND_COUNT];   // per CSC link
 
@@ -327,7 +329,7 @@ void onPowerNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool)
         if (hasCrank) {
             s.cadenceConnected = true;
             s.cadenceMs = millis();
-            if (cad != 0xFF || crankStopped) cadenceSource = KIND_POWER;
+            if (cad != 0xFF || crankStopped) s.cadenceSource = KIND_POWER;
             if (cad != 0xFF) s.cadenceRpm = cad;
             else if (crankStopped) s.cadenceRpm = 0;
         }
@@ -378,7 +380,7 @@ void ingestCrank(SensorKind kind, const wheel_speed::Measurement& m) {
     const uint8_t cad = cadenceFromCrank(crankFromCsc[kind], m.crankRevs, m.crankTime);
     if (cad == 0xFF && !crankStopped) return;
     g_state.with([&](RideState& s) {
-        cadenceSource = kind;
+        s.cadenceSource = kind;
         s.cadenceRpm = cad != 0xFF ? cad : 0;
         s.cadenceMs = now;
         s.cadenceConnected = true;
@@ -519,15 +521,71 @@ class ScanCallbacks : public NimBLEScanCallbacks {
     }
 } scanCallbacks;
 
-void markDisconnected(SensorKind kind) {
+// The same client can be reused on another bike. Ignore an old subscription
+// or a read that completed after this connection went away. Battery messages
+// never count as heartbeats for the measurement stream or sleep recovery.
+void batterySample(SensorKind kind, uint32_t connection, const uint8_t* data, size_t len) {
+    if (!data || len != 1 || data[0] > 100) return;
+    const uint8_t level = data[0];
+    bool changed = false;
     g_state.with([&](RideState& s) {
-        if (cadenceSource == kind) {
+        if (!sensors[kind].connected || sleepWatch[kind].connections != connection) return;
+        auto& old = s.sensorBatteries.pct[kind];
+        changed = old != level;
+        old = level;
+    });
+    if (!changed) return;
+    const char* warning = level <= ble_sensors::BATTERY_CRITICAL ? " CRITICAL" :
+                          level <= ble_sensors::BATTERY_LOW ? " LOW" : "";
+    // Both existing companion apps match "battery:" anywhere in a line
+    // when plotting the head unit gauge. Keep this label distinct.
+    diag::log("sensor battery level: %s %u%%%s", sensors[kind].name, (unsigned)level, warning);
+}
+
+void checkBattery(SensorKind kind, bool initial) {
+    auto& sensor = sensors[kind];
+    if (!sensor.connected || !sensor.client->isConnected()) return;
+    const uint32_t connection = sleepWatch[kind].connections.load();
+    sensor.batteryReadMs = millis();
+    auto* service = sensor.client->getService(NimBLEUUID((uint16_t)0x180F));
+    auto* chr = service ? service->getCharacteristic(NimBLEUUID((uint16_t)0x2A19)) : nullptr;
+    if (!chr) {
+        if (initial) diag::log("sensor battery level: %s unavailable (no Battery Level)", sensor.name);
+        return;
+    }
+    bool subscribed = false;
+    if (initial && (chr->canNotify() || chr->canIndicate())) {
+        subscribed = chr->subscribe(chr->canNotify(),
+            [kind, connection](NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
+                batterySample(kind, connection, data, len);
+            });
+    }
+    if (initial) sensor.pollBattery = !subscribed && chr->canRead();
+    if (chr->canRead() && sensor.connected) {
+        const auto value = chr->readValue();
+        if (value.size() == 1 && value[0] <= 100) {
+            batterySample(kind, connection, value.data(), value.size());
+            return;
+        }
+    }
+    if (sensor.connected)
+        diag::log("sensor battery level: %s %s", sensor.name,
+                  subscribed ? "waiting for notification" : "reading unavailable");
+}
+
+void markDisconnected(SensorKind kind) {
+    uint8_t lastBattery = ble_sensors::BATTERY_UNKNOWN;
+    g_state.with([&](RideState& s) {
+        s.sensorBatteries.connected &= ~(1u << kind);
+        lastBattery = s.sensorBatteries.pct[kind];
+        s.sensorBatteries.pct[kind] = ble_sensors::BATTERY_UNKNOWN;
+        if (s.cadenceSource == kind) {
             s.cadenceRpm = 0xFF;
             s.cadenceMs = 0;
-            cadenceSource = -1;
+            s.cadenceSource = -1;
         }
         if (kind == KIND_POWER || isCsc(kind)) {
-            s.cadenceConnected = cadenceSource >= 0 ||
+            s.cadenceConnected = s.cadenceSource >= 0 ||
                 (kind != KIND_CSC && sensors[KIND_CSC].connected && sensors[KIND_CSC].hasCrank) ||
                 (kind != KIND_POWER && sensors[KIND_POWER].connected && crankFromPower.primed);
         }
@@ -559,6 +617,9 @@ void markDisconnected(SensorKind kind) {
                 break;
         }
     });
+    if (lastBattery != ble_sensors::BATTERY_UNKNOWN)
+        diag::log("sensor battery level: %s last reported %u%% before disconnect",
+                  sensors[kind].name, (unsigned)lastBattery);
 }
 
 class ClientCallbacks : public NimBLEClientCallbacks {
@@ -694,6 +755,7 @@ bool connectSensor(SensorKind kind) {
         return false;
     }
 
+    sensor.pollBattery = false;
     sensor.connected = true;
     sensor.connectedAtMs = millis();
     xSemaphoreTake(candMutex, portMAX_DELAY);
@@ -723,7 +785,10 @@ bool connectSensor(SensorKind kind) {
         if (best[0]) settings::setSensorName(kind, best);
     }
 
+    if (!sensor.connected || !sensor.client->isConnected()) return false;
     g_state.with([&](RideState& s) {
+        if (!sensor.connected) return;
+        s.sensorBatteries.connected |= 1u << kind;
         if (kind == KIND_HR) s.hrConnected = true;
         if (kind == KIND_POWER) s.powerConnected = true;
         // A Cadence-slot link is a cadence source unless its Feature says it
@@ -739,6 +804,7 @@ bool connectSensor(SensorKind kind) {
     static const char* kn[KIND_COUNT] = {"HR", "power", "cadence", "radar", "speed"};
     diag::log("%s connected: %s [%s] make='%s', notify %s", kn[kind], sensor.advName,
               sensor.addr.toString().c_str(), sensor.make, ok ? "on" : "off");
+    checkBattery(kind, true);
     return true;
 }
 
@@ -771,11 +837,10 @@ void task(void*) {
     NimBLEScan* scan = NimBLEDevice::getScan();
     SensorDiscovery discovery;
     for (;;) {
-        uint32_t paired = 0, connected = 0;
-        for (int k = 0; k < KIND_COUNT; ++k) {
+        uint32_t paired = 0;
+        for (int k = 0; k < KIND_COUNT; ++k)
             if (settings::sensorAddrCount(k)) paired |= 1u << k;
-            if (sensors[k].connected) connected |= 1u << k;
-        }
+        const uint32_t connected = connectedMask();
         const uint32_t scanNow = millis();
         if (connected) { lastLinkMs = scanNow; everLinked = true; }
         const bool sensorsRecent = everLinked && scanNow - lastLinkMs < 15 * 60 * 1000;
@@ -817,6 +882,18 @@ void task(void*) {
             if (sensors[k].found && !sensors[k].connected) {
                 if (scan->isScanning()) scan->stop();
                 connectSensor((SensorKind)k);
+            }
+        }
+
+        // Only read sensors that cannot push changes. No extra timer, scan,
+        // or reconnect for a battery, and no GATT reads during a long stop.
+        for (int k = 0; k < KIND_COUNT; ++k) {
+            auto& sensor = sensors[k];
+            if (sensor.connected && sensor.pollBattery &&
+                millis() - sensor.batteryReadMs >= 15 * 60 * 1000 && !ride_recorder::longAutoPaused()) {
+                huntingRadio = true;
+                checkBattery(static_cast<SensorKind>(k), false);
+                huntingRadio = lookNow || pendingConnect;
             }
         }
 
@@ -929,6 +1006,13 @@ void reportSleep() {
     }
 }
 
+uint32_t connectedMask() {
+    uint32_t mask = 0;
+    for (int k = 0; k < KIND_COUNT; ++k)
+        if (sensors[k].connected) mask |= 1u << k;
+    return mask;
+}
+
 bool anyConnected() {
     for (int k = 0; k < KIND_COUNT; ++k)
         if (sensors[k].connected) return true;
@@ -937,13 +1021,21 @@ bool anyConnected() {
 
 HrPacket lastHrPacket() { return lastHr; }
 
+static BatteryLevels batterySnapshot() {
+    BatteryLevels levels;
+    g_state.with([&](RideState& s) { levels = s.sensorBatteries; });
+    return levels;
+}
+
 void links(Link* out) {
+    const auto battery = batterySnapshot();
     for (int k = 0; k < KIND_COUNT; ++k) {
         Link& l = out[k];
         memset(&l, 0, sizeof(l));
         snprintf(l.kind, sizeof(l.kind), "%s", sensors[k].name);
         snprintf(l.pairedAddr, sizeof(l.pairedAddr), "%s", settings::sensorAddr(k));
         l.connected = sensors[k].connected;
+        l.batteryPct = l.connected ? battery.pct[k] : BATTERY_UNKNOWN;
         if (l.connected) {
             snprintf(l.liveAddr, sizeof(l.liveAddr), "%s",
                      sensors[k].addr.toString().c_str());
@@ -1000,19 +1092,23 @@ static const char* makeForAddr(const char* addr) {
 }
 
 int getCandidates(Candidate* out, int maxOut) {
+    const auto battery = batterySnapshot();
     xSemaphoreTake(candMutex, portMAX_DELAY);
     int n = candidateCount < maxOut ? candidateCount : maxOut;
     for (int i = 0; i < n; ++i) {
         out[i] = candidates[i];
         out[i].connected = false;
+        out[i].batteryPct = BATTERY_UNKNOWN;
         out[i].paired = false;
         for (int k = 0; k < KIND_COUNT; ++k) {
             // A FORGET response can precede the asynchronous link teardown.
             if (!settings::sensorPaired(k, candidates[i].addr)) continue;
             out[i].paired = true;
             if (sensors[k].connected &&
-                !strcasecmp(sensors[k].addr.toString().c_str(), candidates[i].addr))
+                !strcasecmp(sensors[k].addr.toString().c_str(), candidates[i].addr)) {
                 out[i].connected = true;
+                out[i].batteryPct = battery.pct[k];
+            }
         }
         out[i].kindsMask = refineCscMask(out[i].addr, out[i].kindsMask);
         // Prefer the human-readable make once we've connected and read the DIS.
@@ -1053,6 +1149,7 @@ int getCandidates(Candidate* out, int maxOut) {
         c.kindsMask = (uint8_t)(1 << k);
         c.paired = true;
         c.connected = live;
+        c.batteryPct = live ? battery.pct[k] : BATTERY_UNKNOWN;
         c.rssi = 0;
         // Fold in any other kinds paired to the same address (e.g. power+cadence).
         for (int k2 = k + 1; k2 < KIND_COUNT; ++k2) {

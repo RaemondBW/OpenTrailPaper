@@ -23,6 +23,23 @@ struct LiveFrame: Equatable {
     var wheelSpeed = false
     var timeValid = false
     var battery = 0
+    var sensorBatteries: [UInt8] = []
+    var cadenceFromPower = false
+
+    func lowBattery(for field: String) -> UInt8? {
+        guard sensorBatteries.count == 5 else { return nil }
+        let pct: UInt8
+        switch field {
+        case "hr": pct = sensorBatteries[0]
+        case "power", "power3s": pct = sensorBatteries[1]
+        case "cadence": pct = sensorBatteries[cadenceFromPower ? 1 : 2]
+        case "speed" where wheelSpeed: pct = sensorBatteries[sensorBatteries[4] == 254 ? 2 : 4]
+        case "radar": pct = sensorBatteries[3]
+        case "sensors": pct = sensorBatteries.min() ?? 255
+        default: return nil
+        }
+        return pct <= 20 ? pct : nil
+    }
     var sats = 0
     /// nil = no speed reading.
     var speedKmh: Double?
@@ -150,6 +167,8 @@ extension LiveFrame {
             wheelSpeed = r.speedFromWheel
             timeValid = r.timeValid
             battery = Int(r.batteryPct)
+            sensorBatteries = Array(r.sensorBatteries)
+            cadenceFromPower = r.cadenceFromPower
             sats = Int(r.sats)
             speedKmh = r.hasSpeedDkmh ? Double(r.speedDkmh) / 10 : nil
             power = r.hasPowerW ? Int(r.powerW) : nil

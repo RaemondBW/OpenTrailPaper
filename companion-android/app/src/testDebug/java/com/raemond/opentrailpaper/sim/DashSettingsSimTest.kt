@@ -186,6 +186,7 @@ class DashSettingsSimTest {
                 item("clock", DashSize.SMALL, half = true),
                 item("battery", DashSize.SMALL, half = true),
                 item("altitude", DashSize.MEDIUM),
+                item("sensors", DashSize.MEDIUM),
                 item("grade", DashSize.MEDIUM, half = true),
                 item("climb", DashSize.MEDIUM, half = true),
                 item("routeleft", DashSize.LARGE),

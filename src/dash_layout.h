@@ -38,6 +38,7 @@ enum DashField : uint8_t {
     DF_CLOCK,
     DF_ROUTE_LEFT,   // distance remaining on the loaded route
     DF_RADAR,       // rear traffic, always a vertical tile
+    DF_SENSORS,     // battery levels by physical BLE link
     DF_COUNT
 };
 

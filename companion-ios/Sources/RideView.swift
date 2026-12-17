@@ -478,7 +478,7 @@ struct RideView: View {
                             Menu {
                                 Picker(["Left cell", "Middle cell", "Right cell"][slot],
                                        selection: $draft.mapFields[slot]) {
-                                    ForEach(DashField.all.filter { $0.id != "radar" }) { f in
+                                    ForEach(DashField.all.filter { $0.id != "radar" && $0.id != "sensors" }) { f in
                                         Text(f.label).tag(f.id)
                                     }
                                 }
@@ -535,7 +535,8 @@ struct RideView: View {
                             liveWatts: liveWatts,
                             ftp: Double(ble.ftpWatts),
                             available: frame.map { f in { f.fieldAvailable($0) } },
-                            hidesUnavailable: frame?.showOffline == false)
+                            hidesUnavailable: frame?.showOffline == false,
+                            sensorFrame: frame)
                     .frame(width: 540 * k)
                     .offset(y: 64 * k)
             }

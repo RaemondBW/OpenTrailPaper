@@ -530,6 +530,24 @@ private class LiveFeed(
 
     override fun zone(field: String): Int = watts(field)?.let { powerZone(it, ftp) } ?: 0
 
+    override fun sensorBatteries(): List<Int> =
+        if (connected) r?.sensorBatteries?.map { it.toInt() and 255 }.orEmpty() else emptyList()
+
+    override fun lowBattery(field: String): Int? {
+        val levels = sensorBatteries()
+        if (levels.size != 5) return null
+        val pct = when (field) {
+            "hr" -> levels[0]
+            "power", "power3s" -> levels[1]
+            "cadence" -> levels[if (r?.cadenceFromPower == true) 1 else 2]
+            "speed" -> if (r?.speedFromWheel == true) levels[if (levels[4] == 254) 2 else 4] else return null
+            "radar" -> levels[3]
+            "sensors" -> levels.min()
+            else -> return null
+        }
+        return pct.takeIf { it <= 20 }
+    }
+
     override fun radar(): List<Int> =
         f?.takeIf { it.hasRadar() }?.radar?.distancesMList?.map { it } ?: emptyList()
 }

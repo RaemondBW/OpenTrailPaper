@@ -38,6 +38,7 @@ data class DashField(
             DashField("sats", "Satellites", "GPS"),
             DashField("clock", "Clock", "Time of day"),
             DashField("routeleft", "Route left", "Distance to the end of the route"),
+            DashField("sensors", "Sensors", "Battery levels of connected sensors"),
             DashField("radar", "Radar", "Varia rear traffic · vertical tile"),
         )
 
@@ -403,7 +404,7 @@ data class DashConfig(
                     tok.firstOrNull() == "map" -> {
                         for (i in 0 until 3) {
                             val f = tok.getOrNull(i + 1) ?: continue
-                            if (f != "radar" && DashField.named(f) != null) strip[i] = f
+                            if (f != "radar" && f != "sensors" && DashField.named(f) != null) strip[i] = f
                         }
                     }
                     else -> chunk.append(rawLine).append('\n')

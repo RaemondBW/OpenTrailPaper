@@ -8,6 +8,7 @@ otp.link.DeviceHello.features         max_count:64
 otp.link.Result.detail                max_size:80
 otp.link.TransferDone.detail          max_size:80
 
+otp.link.RideState.sensor_batteries   max_size:5
 otp.link.StopwatchState.recent        max_count:10
 otp.link.Radar.distances_m            max_count:8
 otp.link.LiveSubscribe.topics         max_count:16

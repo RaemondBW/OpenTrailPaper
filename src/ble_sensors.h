@@ -31,11 +31,31 @@ namespace ble_sensors {
 enum Kind { KIND_HR = 0, KIND_POWER = 1, KIND_CSC = 2, KIND_RADAR = 3, KIND_SPEED = 4,
             KIND_COUNT = 5 };
 
+// Battery Level (0x180F / 0x2A19). Zero is valid. An unsupported or
+// disconnected sensor must never be confused with a flat one.
+constexpr uint8_t BATTERY_UNKNOWN = 0xff;
+constexpr uint8_t BATTERY_LOW = 20;
+constexpr uint8_t BATTERY_CRITICAL = 5;
+struct BatteryLevels {
+    uint8_t connected = 0;  // bit per physical link, including those without a reading
+    uint8_t pct[KIND_COUNT];
+    BatteryLevels() { for (auto& p : pct) p = BATTERY_UNKNOWN; }
+
+    // Stable order on a tie, with no timer-driven cycling on e-paper.
+    int lowestWarning() const {
+        int lowest = -1;
+        for (int k = 0; k < KIND_COUNT; ++k)
+            if (pct[k] <= BATTERY_LOW && (lowest < 0 || pct[k] < pct[lowest])) lowest = k;
+        return lowest;
+    }
+};
+
 struct Candidate {
     char name[32];      // advertised name, or "Manufacturer Model" once connected
     char addr[18];
     uint8_t kindsMask;  // bit per Kind
     int8_t rssi;
+    uint8_t batteryPct;
     bool connected;     // currently connected to us
     bool paired;        // saved in settings
 };
@@ -49,6 +69,7 @@ struct Link {
     char liveAddr[18];     // address of the live link; "" when not connected
     char name[32];         // best identity known: DIS make > NVS > advertised
     bool connected;
+    uint8_t batteryPct;
 };
 
 // The last Heart Rate Measurement (0x2A37) payload we received. Flags bit 0 is
@@ -94,6 +115,8 @@ bool radioBusy();
 // True while any sensor link is up. PM normally holds sleep off; the explicit
 // MAIN_XTAL sensor-sleep profile can release that hold after stable notifications.
 bool anyConnected();
+// One bit per physical BLE link, even when one sensor supplies several fields.
+uint32_t connectedMask();
 // Per-boot established-link experiment; PM also requires the retained crystal.
 bool sleepAllowed();
 void setSleepAllowed(bool on);

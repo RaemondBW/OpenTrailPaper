@@ -148,7 +148,7 @@ struct DashboardEditorView: View {
                                selection: Binding(
                                    get: { config.mapFields[slot] },
                                    set: { config.mapFields[slot] = $0; dirty = true })) {
-                            ForEach(DashField.all.filter { $0.id != "radar" }) { f in
+                            ForEach(DashField.all.filter { $0.id != "radar" && $0.id != "sensors" }) { f in
                                 Text(f.label).tag(f.id)
                             }
                         }
@@ -488,6 +488,7 @@ struct DashPreview: View {
     /// off the page (the device's "Show offline" off) rather than greyed.
     var available: ((String) -> Bool)? = nil
     var hidesUnavailable = false
+    var sensorFrame: LiveFrame? = nil
 
     // Device geometry (ui_render.h). Everything is computed in these units.
     // Not private: the page editor lays its drop targets over the same grid.
@@ -567,7 +568,7 @@ struct DashPreview: View {
     /// Greyed out as the device greys a cell: its sensor is gone, or it has
     /// no value to show.
     private func isStale(_ field: String) -> Bool {
-        guard let available, field != "radar" else { return false }
+        guard let available, field != "radar", field != "sensors" else { return false }
         return !available(field) || (liveText?(field) ?? "").hasPrefix("--")
     }
 
@@ -624,7 +625,7 @@ struct DashPreview: View {
         var classIdx: [String: Int] = [:]
         var labelIdx = 0
 
-        for p in out where !p.hero && p.item.field != "radar" {
+        for p in out where !p.hero && p.item.field != "radar" && p.item.field != "sensors" {
             let availW = p.w - 2 * pad
             let unitW = unit(p.item.field).map { kUnitFace.perChar * CGFloat($0.count) + 6 } ?? 0
             let valH = p.h - pad * 2 - kLabelLadder[1].ascender - halfStep
@@ -687,6 +688,8 @@ struct DashPreview: View {
 
             if p.item.field == "radar" {
                 radarSample(k: k, height: p.h)
+            } else if p.item.field == "sensors" {
+                sensorTile(p, k: k)
             } else if p.hero {
                 VStack(spacing: 0) {
                     caption(p, k: k)
@@ -708,7 +711,31 @@ struct DashPreview: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(.top, (pad + p.label.ascender) * k)
             }
+            if p.item.field != "sensors", let pct = sensorFrame?.lowBattery(for: p.item.field) {
+                let y: CGFloat = p.isRadar ? 6 : p.hero ? 19 : p.w < 210 ? 4 : 19
+                batteryWarning(pct, k: k).offset(x: (p.w - 44) * k, y: y * k)
+            }
         }
+    }
+
+    private func batteryWarning(_ pct: UInt8, k: CGFloat) -> some View {
+        let critical = pct <= 5
+        return Canvas { context, _ in
+            func box(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ color: Color) {
+                let rect = CGRect(x: x*k, y: y*k, width: w*k, height: h*k)
+                context.fill(Path(rect), with: .color(color))
+            }
+            box(0, 0, 28, 17, .black)
+            box(28, 5, 4, 7, .black)
+            if !critical {
+                box(2, 2, 24, 13, .white)
+                box(4, 4, 5, 9, .black)
+            }
+            box(critical ? 12 : 16, 3, 4, 7, critical ? .white : .black)
+            box(critical ? 12 : 16, 11, 4, 3, critical ? .white : .black)
+        }
+        .frame(width: 32*k, height: 17*k)
+        .accessibilityLabel(critical ? "Critical sensor battery" : "Low sensor battery")
     }
 
     /// ui_render's TONE_25: a 2 px dot on a 4 px pitch, in device pixels.
@@ -721,6 +748,63 @@ struct DashPreview: View {
         }
         return Image(uiImage: img)
     }()
+
+    // The samples are for editing only. A live panel with no link data
+    // must never display the editor's example percentages.
+    private func sensorTile(_ p: Placed, k: CGFloat) -> some View {
+        let bytes: [UInt8] = liveText == nil ? [87, 64] : (sensorFrame?.sensorBatteries ?? [])
+        let slots = Array(zip(["HR","PWR","CAD","RDR","SPD"], bytes)).filter { $0.1 != 254 }
+        let cols = max(1, min(slots.count, Int((p.w - 12) / 90)))
+        let rows = max(1, (slots.count + cols - 1) / cols)
+        let header: CGFloat = p.h >= CGFloat(rows * 25 + 50) ? 36 : 0
+        let h = (p.h - header - 12) / CGFloat(rows)
+        let w = (p.w - 12) / CGFloat(cols)
+        let summary = h < 25
+        let visible = summary ? Array(slots.sorted { $0.1 < $1.1 }.prefix(1)) : slots
+        return VStack(spacing: 0) {
+            if header > 0 {
+                HStack(spacing: 0) {
+                    Text("SENSORS").font(.custom("Barlow-SemiBold", size: (p.w >= 210 && p.h >= 130 ? 20 : 15) * k))
+                    .tracking(2 * k).padding(.leading, 16 * k)
+                    .frame(maxWidth: .infinity, alignment: .leading).frame(height: header * k)
+                    if let pct = sensorFrame?.lowBattery(for: "sensors") {
+                        batteryWarning(pct, k: k).padding(.trailing, 12*k)
+                    }
+                }
+            }
+            if slots.isEmpty {
+                Text("NO SENSORS").font(.system(size: 14 * k, weight: .bold))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ForEach(0..<(summary ? 1 : rows), id: \.self) { row in
+                    HStack(spacing: 0) {
+                        ForEach((row * cols)..<min(visible.count, (row+1)*cols), id: \.self) { i in
+                            let (name, pct) = visible[i]
+                            let value = pct > 100 ? "--" : "\(pct)%" + (pct <= 5 ? "!" : "")
+                            VStack(spacing: 2 * k) {
+                                if h >= 70 {
+                                    Text(name).font(.system(size: 14 * k, weight: .bold)).tracking(2 * k)
+                                        .padding(.horizontal, 5 * k)
+                                        .foregroundStyle(pct <= 20 ? Color.white : Color.black)
+                                        .background(pct <= 20 ? Color.black : Color.clear)
+                                    Text(value).font(.custom("BarlowCondensed-Bold", size: min(h - 30, w * 0.53) * k))
+                                } else {
+                                    Text("\(name) \(value)" + (summary && slots.count > 1 ? " +\(slots.count-1)" : ""))
+                                        .font(.system(size: (w >= 134 && h >= 32 ? 20 : 14) * k, weight: .bold))
+                                }
+                            }
+                            .lineLimit(1).minimumScaleFactor(0.5)
+                            .frame(width: (w - 6) * k, height: max(1, (summary ? p.h - 12 : h) - 4) * k)
+                            .foregroundStyle(h < 70 && pct <= 20 ? Color.white : Color.black)
+                            .background(h < 70 && pct <= 20 ? Color.black : Color.clear)
+                            .padding(.horizontal, 3 * k).padding(.vertical, 2 * k)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 6 * k).frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+    }
 
     private func radarSample(k: CGFloat, height: CGFloat) -> some View {
         let riderBottom: CGFloat = height < 600 ? 120 : 130

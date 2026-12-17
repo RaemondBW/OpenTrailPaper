@@ -2023,8 +2023,15 @@ void renderListScreen(uint8_t* fb) {
                 // — connected/saved — is never clipped off the right edge.
                 const char* kinds = shortKinds(c.kindsMask);
                 if (c.connected) {
-                    snprintf(rows[i].subtitle, sizeof(rows[i].subtitle),
-                             "Connected · %s", kinds);
+                    if (c.batteryPct == ble_sensors::BATTERY_UNKNOWN) {
+                        snprintf(rows[i].subtitle, sizeof(rows[i].subtitle),
+                                 "Connected · %s · Battery --", kinds);
+                    } else {
+                        const char* label = c.batteryPct <= ble_sensors::BATTERY_CRITICAL ? "CRITICAL" :
+                                            c.batteryPct <= ble_sensors::BATTERY_LOW ? "LOW" : "Battery";
+                        snprintf(rows[i].subtitle, sizeof(rows[i].subtitle),
+                                 "Connected · %s · %s %u%%", kinds, label, (unsigned)c.batteryPct);
+                    }
                 } else if (c.paired) {
                     snprintf(rows[i].subtitle, sizeof(rows[i].subtitle),
                              "%s · %s", c.rssi ? "In range" : "Saved", kinds);
@@ -2738,6 +2745,10 @@ static void printSensorReport() {
         Serial.printf("  %-8s %-17s %-13s %s\n", l.kind,
                       l.pairedAddr[0] ? l.pairedAddr : "(not paired)",
                       l.connected ? "CONNECTED" : "not connected", l.name);
+        if (l.connected) {
+            if (l.batteryPct == ble_sensors::BATTERY_UNKNOWN) Serial.println("           battery unavailable");
+            else Serial.printf("           battery %u%%\n", (unsigned)l.batteryPct);
+        }
         // Further pairings of the same kind (a trainer's simulated strap, a
         // second bike's meter) — the scanner takes whichever advertises.
         for (int i = 1; i < settings::sensorAddrCount(k); ++i)
@@ -3456,7 +3467,12 @@ struct VisibleFrame {
     void field(uint8_t id, const RideState& s, bool strip) {
         add(id);
         add(dashFieldAvailable(id, s));
-        if (strip && (id == DF_RIDE_TIME || id == DF_MOVING_TIME)) {
+        // Numeric tiles only change when their icon changes, not at every percent.
+        if (!strip) add(dashBatteryWarning(id, s));
+        if (id == DF_SENSORS) {
+            add(s.sensorBatteries.connected);
+            add(s.sensorBatteries.pct);
+        } else if (strip && (id == DF_RIDE_TIME || id == DF_MOVING_TIME)) {
             add((id == DF_RIDE_TIME ? s.elapsedS : s.movingS) / 60);
         } else {
             const char* unit;
@@ -4295,12 +4311,7 @@ void task(void*) {
                     }
                     m.rideCount = cachedRides;
                     m.sdFreeMB = cachedFreeMB;
-                    m.hr = s.hrConnected;
-                    m.pwr = s.powerConnected;
-                    m.cad = s.cadenceConnected;
-                    m.spd = s.speedSensorConnected &&
-                            speed_source::sensorFresh(s, millis());
-                    m.radar = s.radar.connected;
+                    m.sensorBatteries = s.sensorBatteries;
                     m.batteryPercent = s.batteryPercent;
                     m.rideDistanceM = s.distanceM;
                     m.rideElapsedS = s.elapsedS;
