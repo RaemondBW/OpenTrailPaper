@@ -28,13 +28,37 @@ Requires Xcode 16+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen)
 
 ```sh
 cd companion-ios
-xcodegen generate          # produces BikeGPSCompanion.xcodeproj
-open BikeGPSCompanion.xcodeproj
+xcodegen generate          # produces OpenTrailPaper.xcodeproj
+open OpenTrailPaper.xcodeproj
 ```
 
 Set your development team in the target's Signing settings, then run on an
 iPhone (BLE needs a real device; the simulator has no Bluetooth). The app
 auto-scans for the device by its GATT service UUID on launch.
+
+## Ride GPS in the background
+
+In the app, grant Bluetooth and Location, then enable **Settings → Permissions
+→ Ride GPS in the background**. In iPhone Settings, allow **Always** and
+enable **Precise Location** for OpenTrailPaper. Leave the app in the
+background when you lock the phone. Force-quitting can prevent Bluetooth
+delivery until you reopen it.
+
+The switch defaults to off. A fresh ride status from the connected, authenticated
+head unit starts backup GPS when recording without a fix. Background sharing ends
+when recording ends, the link drops, ride status goes quiet for 20 seconds,
+or the receiver has held a fix for 8 seconds. A reported auto-pause of 2 minutes
+also stops assistance. A fresh status can request it again on resume or loss of
+fix. With the app open, a coarse location can still help the receiver warm up
+before recording.
+
+To check on a real iPhone, lock it **before** starting a recording on a
+connected head unit that lacks a fix. Keep the phone where it can get a fix.
+Look for `rec: position source -> PHONE` in the head unit log, then a return
+to device GPS when the receiver locks. Verify the phone stops sharing after
+lock or ride end. Repeat with the switch off to check the idle case.
+The recorder accepts phone positions less than 10 seconds old with accuracy
+of 50 metres or better. Sensor samples can be recorded without a position.
 
 ## BLE protocol (matches `src/ble_server.cpp`)
 

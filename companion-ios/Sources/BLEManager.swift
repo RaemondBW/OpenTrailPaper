@@ -656,7 +656,7 @@ final class BLEManager: NSObject, ObservableObject {
     /// The set last sent; RIDE alone is what the device starts with.
     private var liveTopicsSent: [LinkLiveTopic] = [.ride]
     /// The app is in the foreground; a backgrounded app asks for RIDE only.
-    private var appActive = true
+    private var appActive = UIApplication.shared.applicationState == .active
     private var liveObservers: [NSObjectProtocol] = []
 
     // MARK: album art (CHR_MEDIA)
@@ -749,12 +749,16 @@ final class BLEManager: NSObject, ObservableObject {
     /// and should behave as if a device were attached. Set only by `-demo-mesh`.
     @Published var demoMesh = false
 
-    // One-shot location handed to the device on connect so its GPS warm-starts
-    // near the phone instead of cold-searching the whole sky.
     private let locationManager = CLLocationManager()
-    private var wantsAiding = false
+    private var locationPolicy = RideLocationPolicy()
+    private var locationMode = RideLocationPolicy.Mode.off
+    private var locationWatchdog: Task<Void, Never>?
+    private static let backupKey = "rideBackgroundGPS"
+    private static let upgradeKey = "askedForAlwaysGPS"
+    @Published private(set) var backgroundGPS = UserDefaults.standard.bool(forKey: BLEManager.backupKey)
+    @Published private(set) var alwaysLocation = false
+    @Published private(set) var preciseLocation = false
     /// Whether the device has told us its state since this connection came up.
-    /// The first status is special: see syncLocationStreamToDeviceFix().
     private var sawStatusSinceConnect = false
     // Consecutive connections that died before ever delivering a status.
     // Three in a row is the stale-pairing signature: iOS reconnects with keys
@@ -834,7 +838,6 @@ final class BLEManager: NSObject, ObservableObject {
     private var onFallbackAttempt = false
     /// forgetDevice() is tearing the link down: don't reconnect to it.
     private var forgetting = false
-    private var fixStableTask: Task<Void, Never>?   // debounce stopping the stream
     @Published var lastAidingSent: Date? = nil
 
     private var dlBuffer = Data()
@@ -1113,10 +1116,13 @@ final class BLEManager: NSObject, ObservableObject {
         if isDemoDash { state = .connected; dashConfig = .deviceDefault }
         if isDemoLive { seedLiveDemo() }
         locationManager.delegate = self
+        locationManager.activityType = .fitness
         locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
         let a = locationManager.authorizationStatus
         locationAuthorized = (a == .authorizedWhenInUse || a == .authorizedAlways)
         locationPermission = Self.state(of: a)
+        alwaysLocation = a == .authorizedAlways
+        preciseLocation = locationManager.accuracyAuthorization == .fullAccuracy
         // Readable WITHOUT creating a central, which is the point: it tells us
         // whether Bluetooth was already refused before we consider prompting.
         bluetoothPermission = Self.state(of: CBCentralManager.authorization)
@@ -1146,6 +1152,8 @@ final class BLEManager: NSObject, ObservableObject {
                            object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.appActive = false
+                    if self?.scanningSensors == true { self?.stopSensorScan() }
+                    self?.reconcileLocation()
                     self?.updateLiveTopics()
                 }
             },
@@ -1153,6 +1161,7 @@ final class BLEManager: NSObject, ObservableObject {
                            object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.appActive = true
+                    self?.reconcileLocation()
                     self?.updateLiveTopics()
                     self?.reconnectIfStalled()
                 }
@@ -1272,10 +1281,13 @@ final class BLEManager: NSObject, ObservableObject {
         let a = locationManager.authorizationStatus
         locationAuthorized = (a == .authorizedWhenInUse || a == .authorizedAlways)
         locationPermission = Self.state(of: a)
+        alwaysLocation = a == .authorizedAlways
+        preciseLocation = locationManager.accuracyAuthorization == .fullAccuracy
         bluetoothPermission = Self.state(of: CBCentralManager.authorization)
         // Permission granted while we were away: bring the radio up now, so the
         // device connects without the user having to hunt for a button.
         if bluetoothPermission.isGranted { startCentral() }
+        reconcileLocation()
     }
 
     private static func state(of a: CLAuthorizationStatus) -> PermissionState {
@@ -1305,69 +1317,70 @@ final class BLEManager: NSObject, ObservableObject {
 
     // MARK: GPS aiding + live phone position
 
-    // Stream the phone's location to the device: warm-starts its GPS (AGNSS
-    // seed), and serves as a fallback position + altitude source when the
-    // device's own GPS has no fix. Started on connect, stopped on disconnect.
-
     /// The device takes the phone's position: PhoneLocation over the link,
     /// else the route characteristic's 0x08.
     private var canSendLocation: Bool {
         link.ready ? link.has(.phoneLocation) : (legacyActive && routeChar != nil)
     }
 
-    /// Begin streaming the phone's location to the device.
-    func startLocationStream() {
-        guard canSendLocation, peripheral != nil else { return }
-        wantsAiding = true
+    func setBackgroundGPS(_ enabled: Bool) {
+        backgroundGPS = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.backupKey)
+        // Never prompt on a Bluetooth wake. The upgrade is a separate,
+        // explicit Settings action after the initial When In Use grant.
+        if enabled && appActive && locationManager.authorizationStatus == .authorizedWhenInUse &&
+            !UserDefaults.standard.bool(forKey: Self.upgradeKey) {
+            UserDefaults.standard.set(true, forKey: Self.upgradeKey)
+            locationManager.requestAlwaysAuthorization()
+        }
+        reconcileLocation()
+    }
+
+    private var locationNow: TimeInterval { Date().timeIntervalSinceReferenceDate }
+
+    private func reconcileLocation() {
         let auth = locationManager.authorizationStatus
-        if auth == .notDetermined {
-            locationManager.requestWhenInUseAuthorization()
-        } else if auth == .authorizedWhenInUse || auth == .authorizedAlways {
-            beginLocationUpdates()
-        } else {
-            wantsAiding = false   // denied — nothing we can do
+        let allowed = auth == .authorizedAlways || auth == .authorizedWhenInUse
+        let background = backgroundGPS && auth == .authorizedAlways
+        let connected = state == .connected && authenticatedSinceConnect &&
+            peripheral != nil && canSendLocation
+        let next: RideLocationPolicy.Mode = allowed && connected
+            ? locationPolicy.mode(at: locationNow, foreground: appActive, backgroundAllowed: background)
+            : .off
+        let keepAlive = next == .ride && background
+        guard next != locationMode || locationManager.allowsBackgroundLocationUpdates != keepAlive else { return }
+
+        if locationMode != .off { locationManager.stopUpdatingLocation() }
+        locationMode = next
+        locationManager.allowsBackgroundLocationUpdates = keepAlive
+        locationManager.showsBackgroundLocationIndicator = keepAlive
+        locationManager.pausesLocationUpdatesAutomatically = next != .ride
+        locationWatchdog?.cancel()
+        locationWatchdog = nil
+        lastAidingSent = nil
+        NSLog("[gps] device assistance %@, background %d", String(describing: next), keepAlive)
+        guard next != .off else { return }
+        locationManager.desiredAccuracy = next == .ride
+            ? kCLLocationAccuracyBest : kCLLocationAccuracyHundredMeters
+        locationManager.startUpdatingLocation()
+        // The device sends ride status at 1 Hz. Stop even if notifications
+        // stall while CoreBluetooth still considers the connection alive.
+        locationWatchdog = Task { @MainActor [weak self] in
+            while !Task.isCancelled, let delay = self?.nextLocationCheck {
+                do { try await Task.sleep(for: .seconds(delay)) }
+                catch { return }
+                self?.reconcileLocation()
+            }
         }
     }
 
-    private func beginLocationUpdates() {
-        wantsAiding = true
-        // Background location (the blue status bar; keeps the phone's GPS running
-        // while the app is backgrounded) is only justified while a ride is being
-        // recorded — then the pocketed phone stays a seed/backup for the device.
-        // When not recording we only run location in the FOREGROUND to seed the
-        // device; iOS suspends it once the app backgrounds, so there's no battery
-        // drain or blue bar while idle. See updateBackgroundLocationMode().
-        locationManager.allowsBackgroundLocationUpdates = status.recording
-        locationManager.pausesLocationUpdatesAutomatically = !status.recording
-        applyAidingAccuracy()
-        locationManager.startUpdatingLocation()
-        locationManager.requestLocation()   // nudge an immediate first fix
+    private var nextLocationCheck: TimeInterval {
+        locationPolicy.nextCheck(at: locationNow)
     }
 
-    /// Seeding the receiver needs a rough position; being the RECORDED position
-    /// while the head unit has no fix needs a real one. The device throws away
-    /// any phone fix it is told is worse than 50 m, which is most of what
-    /// `kCLLocationAccuracyHundredMeters` produces, so a recording ride asks for
-    /// the good one. Only while recording: full accuracy in the background is
-    /// what actually costs the phone's battery.
-    private func applyAidingAccuracy() {
-        locationManager.desiredAccuracy = status.recording
-            ? kCLLocationAccuracyBest : kCLLocationAccuracyHundredMeters
-    }
-
-    // Tie background location to the ride state: only a recording ride warrants
-    // the phone tracking in the background. Called as the recording flag changes.
-    private func updateBackgroundLocationMode() {
-        guard wantsAiding else { return }
-        locationManager.allowsBackgroundLocationUpdates = status.recording
-        locationManager.pausesLocationUpdatesAutomatically = !status.recording
-        applyAidingAccuracy()
-    }
-
-    func stopLocationStream() {
-        wantsAiding = false
-        locationManager.stopUpdatingLocation()
-        locationManager.allowsBackgroundLocationUpdates = false
+    private func stopLocationStream() {
+        locationPolicy = RideLocationPolicy()
+        reconcileLocation()
     }
 
     private func transmitAiding(_ loc: CLLocation) {
@@ -1375,7 +1388,7 @@ final class BLEManager: NSObject, ObservableObject {
         // keep the receiver seeded, but while a ride is recording these fixes are
         // the head unit's fallback TRACK whenever its own receiver has nothing —
         // and a track sampled every 3 s cuts corners. 1 s while recording.
-        let minGap: TimeInterval = status.recording ? 1 : 3
+        let minGap: TimeInterval = locationMode == .ride ? 1 : 3
         if let last = lastAidingSent, Date().timeIntervalSince(last) < minGap { return }
         if link.ready {
             guard link.has(.phoneLocation) else { return }
@@ -2300,6 +2313,7 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     func startSensorScan() {
+        guard appActive else { return }
         if link.ready { scanningSensors = true; sensorCommand(.scanStart); return }
         guard let c = sensorsChar, let p = peripheral else { return }
         scanningSensors = true
@@ -4850,7 +4864,6 @@ extension BLEManager: CBPeripheralDelegate {
                    workoutChar, mediaChar].compactMap({ $0 }) {
             p.setNotifyValue(true, for: ch)
         }
-        if routeChar != nil { startLocationStream() }   // warm-start + live fallback position
         if mapChar != nil { loadMapLayersState() }
     }
 
@@ -4873,7 +4886,6 @@ extension BLEManager: CBPeripheralDelegate {
         }
         liveTopicsSent = [.ride]   // the device's default after Hello
         updateLiveTopics()
-        startLocationStream()
         refreshSensors()
         if link.has(.mesh) { refreshMesh() }
         if link.has(.workouts) { listWorkoutsLink() }
@@ -5041,6 +5053,7 @@ extension BLEManager: CBPeripheralDelegate {
         }
         guard let data = ch.value else { return }
         MainActor.assumeIsolated {
+            guard peripheral?.identifier == p.identifier else { return }
             // Every characteristic on the device needs an authenticated link,
             // so any value arriving proves one.
             if !authenticatedSinceConnect { markAuthenticated() }
@@ -5393,7 +5406,7 @@ extension BLEManager: CBPeripheralDelegate {
         case .unreadable: s.sdCard = .unreadable
         default: s.sdCard = .unknown   // firmware before it was reported
         }
-        applyStatus(s)
+        applyStatus(s, paused: r.autoPaused)
     }
 
     private func parseStatus(_ d: Data) {
@@ -5416,7 +5429,7 @@ extension BLEManager: CBPeripheralDelegate {
         applyStatus(s)
     }
 
-    private func applyStatus(_ s: DeviceStatus) {
+    private func applyStatus(_ s: DeviceStatus, paused: Bool = false) {
         let sdBefore = status.sdCard
         status = s
         if s.sdCard.isProblem {
@@ -5426,42 +5439,11 @@ extension BLEManager: CBPeripheralDelegate {
         } else if s.sdCard == .ok && sdBefore.isProblem {
             refreshDeviceTiles()   // a card went in: ask what is on THIS one
         }
-        syncLocationStreamToDeviceFix()
-        updateBackgroundLocationMode()   // background GPS only while recording
-    }
-
-    // Only run iOS location (and the blue background indicator) while the device
-    // NEEDS it. Once the device has its own GPS fix, stop streaming; resume if it
-    // loses the fix. Debounced so a brief dropout doesn't flap the stream.
-    private func syncLocationStreamToDeviceFix() {
-        guard state == .connected, canSendLocation else { return }
-        let firstStatus = !sawStatusSinceConnect
+        guard state == .connected, authenticatedSinceConnect else { return }
         sawStatusSinceConnect = true
-        barrenConnects = 0   // a working link ends the stale-pairing streak
-        if firstStatus { rememberPairedDevice() }   // the device admitted us: ours
-        if status.gpsFix {
-            // The device was ALREADY locked when we connected. We start the
-            // stream the moment the route characteristic shows up, before the
-            // device has told us anything about itself, so this is the first
-            // chance to know it was never needed — drop it now rather than
-            // running the phone's GPS through the debounce window. That window
-            // exists to ride out a DROPOUT mid-ride, not to delay this.
-            if firstStatus {
-                fixStableTask?.cancel(); fixStableTask = nil
-                if wantsAiding { stopLocationStream() }
-                return
-            }
-            if wantsAiding && fixStableTask == nil {
-                fixStableTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 8_000_000_000)   // fix held 8 s
-                    if !Task.isCancelled, status.gpsFix { stopLocationStream() }
-                    fixStableTask = nil
-                }
-            }
-        } else {
-            fixStableTask?.cancel(); fixStableTask = nil
-            if !wantsAiding { startLocationStream() }   // device is cold again — help it
-        }
+        barrenConnects = 0
+        locationPolicy.report(at: locationNow, recording: s.recording, fix: s.gpsFix, paused: paused)
+        reconcileLocation()
     }
 
     // Values pushed from the device (on connect, or when edited on the unit).
@@ -5499,25 +5481,30 @@ extension BLEManager: CLLocationManagerDelegate {
             let a = m.authorizationStatus
             locationAuthorized = (a == .authorizedWhenInUse || a == .authorizedAlways)
             locationPermission = Self.state(of: a)
-            if wantsAiding, a == .authorizedWhenInUse || a == .authorizedAlways {
-                beginLocationUpdates()
-            } else if a == .denied || a == .restricted {
-                wantsAiding = false
-            }
+            alwaysLocation = a == .authorizedAlways
+            preciseLocation = m.accuracyAuthorization == .fullAccuracy
+            reconcileLocation()
         }
     }
 
     nonisolated func locationManager(_ m: CLLocationManager,
                                      didUpdateLocations locs: [CLLocation]) {
         MainActor.assumeIsolated {
-            guard wantsAiding, let loc = locs.last else { return }
+            reconcileLocation()
+            guard let loc = locs.last, RideLocationPolicy.usable(
+                age: -loc.timestamp.timeIntervalSinceNow, accuracy: loc.horizontalAccuracy,
+                mode: locationMode) else { return }
             transmitAiding(loc)   // stream every fix (throttled inside)
         }
     }
 
     nonisolated func locationManager(_ m: CLLocationManager,
                                      didFailWithError error: Error) {
-        MainActor.assumeIsolated { wantsAiding = false }
+        // A transient failure (e.g. locationUnknown) leaves continuous
+        // updates running. Never turn it into a stop/start loop at 1 Hz.
+        MainActor.assumeIsolated {
+            if (error as? CLError)?.code == .denied { reconcileLocation() }
+        }
     }
 }
 
