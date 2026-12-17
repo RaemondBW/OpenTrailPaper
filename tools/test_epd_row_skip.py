@@ -58,7 +58,8 @@ SIM = r'''
 #include <vector>
 
 static int64_t now_us = 0;
-static int64_t esp_timer_get_time() { return now_us; }
+static unsigned reads = 0;
+static int64_t esp_timer_get_time() { ++reads; return now_us; }
 static void epd_wait_until_us(int64_t t) { if (t > now_us) now_us = t; }
 static void epd_hold_ns(int) {}
 #define EPD_DELAY_US(us) (now_us += (us))
@@ -100,6 +101,7 @@ int main() {
   dec_nsweeps[40] = 1;
 
   const int64_t full = run_pass(false);
+  assert(reads == 2); // pass start/end only
   assert((int)sent.size() == 64);
 
   const int64_t with_skip = run_pass(true);

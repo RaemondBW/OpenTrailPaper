@@ -1,3 +1,4 @@
+#include "gps_bars.h"
 #include "task_events.h"
 #include "ui_dashboard.h"
 
@@ -56,6 +57,7 @@ namespace {
 TouchDrvGT911 touch;
 bool touchOk = false;
 int refreshCount = 0;
+uint32_t skippedRenders = 0, renderedFrames = 0;
 
 // Shadow of the last frame actually pushed to glass. The panel must not
 // repaint when nothing changed (design: "static chrome never repaints"),
@@ -106,6 +108,8 @@ float mapTestHeading = -1.0f;   // console `heading`: stands in for the real one
 MapBaseCache mapCache;
 bool mapCacheOn = true;
 bool mapCacheAllocated = false;
+bool cacheWater = false;
+uint8_t* cacheStorage[MapBaseCache::kSlots] = {};
 MapBaseKey mapViewKey;              // the view on screen
 uint32_t mapStillSince = 0;         // when it last moved
 uint32_t mapPrerenderNotBefore = 0;
@@ -228,7 +232,7 @@ bool meshNoticeShown() {
     return true;
 }
 void buildMapScreenData(const RideState& s, MapScreenData& map,
-                        bool finalFrame = false);
+                        bool finalFrame = false, bool baseOnly = false);
 
 // Which screen the Sensors page was opened from, so back returns there.
 Screen sensorsFrom = SCREEN_MENU;
@@ -447,15 +451,14 @@ void shutdownDevice(uint8_t* fb, const char* reason) {
     // generating VPOS/VNEG/VGH/VGL for the entire sleep — the enables are latched
     // in the expander, which is on the always-on 3V3, and the driver's own
     // power-off timer never gets to run because we stop the CPU first. This
-    // waits out the driver's stock idle countdown, deliberately armed by the
-    // paint above and never shortened — see epd_compat.h for the mid-drive
-    // rail-cut race that shortening it caused. The image survives regardless:
+    // waits for the driver's idle-off completion after the final latch.
+    // The image survives regardless:
     // e-paper needs no power to hold a frame, which is the whole premise of the
     // farewell screen.
     epdc_power_off_wait();
     // Verify the rails are actually down (and force them if not) BEFORE the
     // final SD flush, so the readback lands in the card's log. A device
-    // measured ~30 mA "off" for hours; the blind wait alone was not evidence.
+    // measured ~30 mA "off" for hours, so verify actual hardware state.
     epdc_power_off_verify();
     // Then the ESP32 side of the panel bus. The driver leaves CKV/SPV high,
     // and gpio_deep_sleep_hold_en() below would hold them high into the
@@ -1446,13 +1449,23 @@ MapBaseKey mapKeyFor(const MapScreenData& map) {
 }
 
 void mapCacheAllocate() {
-    if (mapCacheAllocated) return;
+    const bool water = epdc_scan_enabled();
+    if (mapCacheAllocated && water == cacheWater) return;
+    // Only the scan engine reads water bits. A mode switch changes the
+    // labels' offset too, so retire every slot before reusing the storage.
+    cacheWater = water;
+    ui_map_collect_water(water);
+    mapCache.clear();
+    mapFrameWater = nullptr;
     mapCacheAllocated = true;
     const size_t bytes = fbSize / 4 + sizeof(MapLayerFacts) + kMapCachePois * sizeof(MapPoi) +
-                         fbSize / 8 + MAP_MAX_LABELS * sizeof(MapLabel);
-    for (int i = 0; i < MapBaseCache::kSlots; ++i)
-        mapCache.attach(i, (uint8_t*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM));
-    mapPrerenderFb = (uint8_t*)heap_caps_malloc(fbSize, MALLOC_CAP_SPIRAM);
+                         (water ? fbSize / 8 : 0) + MAP_MAX_LABELS * sizeof(MapLabel);
+    for (int i = 0; i < MapBaseCache::kSlots; ++i) {
+        if (cacheStorage[i]) heap_caps_free(cacheStorage[i]);
+        cacheStorage[i] = (uint8_t*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+        mapCache.attach(i, cacheStorage[i]);
+    }
+    if (!mapPrerenderFb) mapPrerenderFb = (uint8_t*)heap_caps_malloc(fbSize, MALLOC_CAP_SPIRAM);
 }
 
 MapLayerFacts* cachedFacts(const uint8_t* layer) { return (MapLayerFacts*)(layer + fbSize / 4); }
@@ -1495,7 +1508,7 @@ uint8_t* cachedWater(const uint8_t* layer) {
 }
 
 MapLabel* cachedLabels(const uint8_t* layer) {
-    return (MapLabel*)(cachedWater(layer) + fbSize / 8);
+    return (MapLabel*)(cachedWater(layer) + (cacheWater ? fbSize / 8 : 0));
 }
 
 // What a stored layer needs besides its pixels. Call straight after drawing it.
@@ -1514,6 +1527,7 @@ void mapCacheKeepExtras(uint8_t* layer, const MapScreenData& map) {
     facts->names = map.nameCount;
     facts->labels = ui_map_place_street_names(map, cachedLabels(layer));
 
+    if (!cacheWater) return;
     uint8_t* bits = cachedWater(layer);
     memset(bits, 0, fbSize / 8);
     if (const uint8_t* mask = ui_map_dither_mask()) {
@@ -1524,7 +1538,7 @@ void mapCacheKeepExtras(uint8_t* layer, const MapScreenData& map) {
 }
 
 void buildMapScreenData(const RideState& s, MapScreenData& map,
-                        bool finalFrame) {
+                        bool finalFrame, bool baseOnly) {
     map.riderX = 270;
     map.riderY = 430;
     // Track-up: the world rotates so travel direction is up; the rider
@@ -1622,15 +1636,15 @@ void buildMapScreenData(const RideState& s, MapScreenData& map,
                               /*cachedOnly=*/finalFrame ? false : !mapFullPass);
     }
 
+    if (baseOnly) return;
     if (routes::active() && routeScreenPts) {
+        const map_tiles::ScreenProjection projection(lat, lon, mapMpp, map.riderX, map.riderY, rot);
         int n = routes::pointCount();
         if (n > MAX_ROUTE_SCREEN_PTS) n = MAX_ROUTE_SCREEN_PTS;
         for (int i = 0; i < n; ++i) {
             double plat, plon;
             routes::point(i, plat, plon);
-            map_tiles::geoToScreen(plat, plon, lat, lon, mapMpp, map.riderX,
-                                   map.riderY, rot, routeScreenPts[i * 2],
-                                   routeScreenPts[i * 2 + 1]);
+            projection.project(plat, plon, routeScreenPts[i * 2], routeScreenPts[i * 2 + 1]);
         }
         map.route = routeScreenPts;
         map.routePointCount = n;
@@ -1652,37 +1666,41 @@ void renderMapWithCache(const MapScreenData& map, const RideState& s, uint8_t* f
         mapViewKey = key;
         mapStillSince = now;
     }
+    static unsigned movingMisses = 0;
+    mapFrameWater = nullptr;
+    if (!mapFrameBase) memset(fb, 0xFF, fbSize);
     if (!mapCacheOn) {
         ui_render_map(map, s, fb);
         return;
     }
-    mapFrameWater = nullptr;
     if (mapFrameBase) {
+        movingMisses = 0;
         mapCacheHits++;
-        mapFrameWater = cachedWater(mapFrameBase);
+        mapFrameWater = cacheWater ? cachedWater(mapFrameBase) : nullptr;
         mapLayerExpand(mapFrameBase, fb);
         ui_render_map(map, s, fb, /*baseDrawn=*/true);
         return;
     }
     mapCacheMisses++;
     // A partial frame is missing tiles, so it is not worth keeping.
-    uint8_t* save = map.partial ? nullptr : mapCache.claim(now);
+    // After repeated misses at >2 pixels per frame, packing just
+    // evicts useful zooms. Resume admission immediately when slowing.
+    const bool moving = !cacheWater && mapTestHeading < 0 && s.speedKmh > 7.2f * mapMpp
+                     && now - mapStillSince < 1000;
+    if (!moving) movingMisses = 0;
+    else if (movingMisses < 3 && !map.partial) ++movingMisses;
+    uint8_t* save = map.partial || movingMisses >= 3 ? nullptr : mapCache.claim(now);
     mapLayerBeingKept = save;
     ui_render_map(map, s, fb, false, save ? mapLayerKeep : nullptr);
     if (save) {
         mapCacheKeepExtras(save, map);
         mapCache.commit(save, key, now);
-        mapFrameWater = cachedWater(save);
+        mapFrameWater = cacheWater ? cachedWater(save) : nullptr;
     }
 }
 
-void renderMapScreen(const RideState& s, uint8_t* fb) {
-    MapScreenData map = {};
-    for (int i = 0; i < 3; ++i) map.stripFields[i] = dash_config::mapField(i);
-    uint32_t m0 = millis();
-    buildMapScreenData(s, map);
-    uint32_t m1 = millis();
-
+void renderMapScreen(const RideState& s, uint8_t* fb, const MapScreenData& map,
+                     uint32_t m0, uint32_t m1) {
     // A finger arrived while this frame was being built. Don't spend the panel
     // on it — one paint is 130-400 ms, and that is 130-400 ms in which nothing
     // acknowledges the touch. Put the LAST PAINTED frame back and return, so
@@ -1690,10 +1708,8 @@ void renderMapScreen(const RideState& s, uint8_t* fb) {
     // reach the glass is the pressed zoom button.
     //
     // Restoring from shadowFb rather than just returning is the whole point: the
-    // caller memsets the framebuffer to white before this runs, so returning
-    // early leaves a BLANK screen — status bar, data fields and all — with only
-    // the acknowledgement drawn on it. shadowFb is by definition what is
-    // currently on the glass, so this is a no-op repaint rather than a wipe.
+    // framebuffer may still contain pressed controls. Restore exactly what
+    // the shadow comparison expects, including the status bar and fields.
     if ((touchIrq || touchWasDown) && shadowFb) {
         memcpy(fb, shadowFb, fbSize);
         forceDraw = true;
@@ -1749,6 +1765,7 @@ void mapPrerenderStep() {
     const uint32_t now = millis();
     if (now - mapStillSince < kMapStillMs || (int32_t)(now - mapPrerenderNotBefore) < 0) return;
     if (touchIrq || touchWasDown) return;
+    mapCacheAllocate();
 
     for (const float mpp : {mapMpp / 2.0f, mapMpp * 2.0f}) {
         if (mpp < 1.0f || mpp > 32.0f) continue;
@@ -1763,7 +1780,7 @@ void mapPrerenderStep() {
         mapFullPass = true;      // this one may read the card, and has the time to
         MapScreenData map = {};
         const RideState s = g_state.snapshot();
-        buildMapScreenData(s, map);
+        buildMapScreenData(s, map, false, true);
         mapMpp = liveMpp;
         mapFullPass = liveFullPass;
 
@@ -3196,6 +3213,8 @@ static void runConsoleLine(char* line) {
         else if (arg && !strcasecmp(arg, "off")) power_mgmt::requestSleep(false);
         else if (arg) { Serial.println("[cmd] pm [on|off]"); return; }
         power_mgmt::report();
+        Serial.printf("[ui] rendered=%lu skipped=%lu paints=%d\n",
+                      (unsigned long)renderedFrames, (unsigned long)skippedRenders, refreshCount);
         auto reportWaits = [](const char* task, const events::Signal& signal) {
             Serial.printf("[wait] %s events=%lu timeouts=%lu\n", task,
                           (unsigned long)signal.wakes.load(), (unsigned long)signal.timeouts.load());
@@ -3205,6 +3224,7 @@ static void runConsoleLine(char* line) {
         reportWaits("sensors", events::sensors());
         reportWaits("recorder", events::recorder());
         reportWaits("ui", events::ui());
+        epdc_scan_report();
     } else if (!strcasecmp(cmd, "sd")) {
         // SD.cardType() is cached metadata. After a failed SD.begin() it is
         // NONE regardless of which initialization or filesystem stage failed.
@@ -3423,6 +3443,85 @@ void pollSerialCommands() {
     }
 }
 
+// Compare only the inputs to static pages. Encode fields individually so
+// padding, timestamps and invisible sensor noise can't defeat the comparison.
+// Static scratch belongs to the UI task, keeping the task stack small.
+struct VisibleFrame {
+    uint8_t bytes[640];
+    size_t used;
+    template<class T> void add(const T& value) {
+        if (used + sizeof(value) <= sizeof(bytes)) memcpy(bytes + used, &value, sizeof(value));
+        used += sizeof(value);
+    }
+    void field(uint8_t id, const RideState& s, bool strip) {
+        add(id);
+        add(dashFieldAvailable(id, s));
+        if (strip && (id == DF_RIDE_TIME || id == DF_MOVING_TIME)) {
+            add((id == DF_RIDE_TIME ? s.elapsedS : s.movingS) / 60);
+        } else {
+            const char* unit;
+            char value[32] = {};
+            dashFieldValue(id, s, value, sizeof(value), &unit);
+            add(value);
+        }
+    }
+};
+
+static bool unchangedPage(const RideState& s, const MapScreenData& map, bool forced) {
+    static VisibleFrame previous{}, next{};
+    if (powerOverlay || routes::navPending() || routes::navActive() || s.routeActive ||
+        s.ridePaused || noticeUp || ble_server::pairingCode() || s.radar.connected ||
+        (screen == SCREEN_MAP && (!mapFrameBase || map.partial || map.peerCount ||
+                                  zoomHeld || touchIrq || touchWasDown || mapFullPass)) ||
+        (screen == SCREEN_DASH && dash_config::page(dashPage).kind != DP_FIELDS) ||
+        (screen != SCREEN_SETTINGS && screen != SCREEN_MAPLAYERS &&
+         screen != SCREEN_DASH && screen != SCREEN_MAP)) {
+        previous.used = 0;
+        return false;
+    }
+    next.used = 0;
+    next.add(screen);
+    next.add(s.timeValid);
+    next.add(s.timeValid ? s.utc / 60 : 0);
+    next.add(s.tzMin); next.add(s.clock24h); next.add(s.useMiles);
+    next.add(s.phoneConnected); next.add(s.statusGpsBars); next.add(s.sdCard);
+    next.add(s.recording); next.add(s.cardFull);
+    next.add(s.hrConnected); next.add(s.powerConnected); next.add(s.speedSource);
+    next.add(s.batteryPercent); next.add(s.charging); next.add(s.showOffline);
+    next.add(dash_config::version());
+    if (screen == SCREEN_SETTINGS) {
+        next.add(settings::ftpWatts()); next.add(settings::tzMinutes());
+        next.add(settings::backlight()); next.add(settings::useMiles());
+        next.add(settings::usbDrive()); next.add(mesh_service::enabled());
+    } else if (screen == SCREEN_MAPLAYERS) {
+        next.add(settings::mapLayers());
+    } else if (screen == SCREEN_MAP) {
+        next.add(mapFrameBase); next.add(map_store::generation()); next.add(map.layers);
+        next.add(map.centerLat); next.add(map.centerLon); next.add(map.metersPerPixel);
+        next.add(map.headingDeg); next.add(map.northDeg); next.add(map.trackUp);
+        next.add(map.phonePosition); next.add(map.hasMap);
+        for (auto id : map.stripFields) next.field(id, s, true);
+    } else {
+        next.add(dashPage); next.add(s.ftpW);
+        const auto& layout = dash_config::page(dashPage).layout;
+        for (int i = 0; i < layout.count; ++i) {
+            const auto& item = layout.items[i];
+            next.add(item.size);
+            next.field(item.field, s, false);
+            if (item.field == DF_POWER || item.field == DF_POWER3S)
+                next.add(s.power3sW != 0xFFFF ? s.power3sW : s.powerW);
+        }
+    }
+    if (next.used > sizeof(next.bytes)) { previous.used = 0; return false; }
+    if (!forced && previous.used == next.used && !memcmp(previous.bytes, next.bytes, next.used)) {
+        if (screen == SCREEN_MAP) ++mapCacheHits;
+        ++skippedRenders;
+        return true;
+    }
+    previous = next;
+    return false;
+}
+
 void task(void*) {
     uint32_t lastDraw = 0;
     Screen lastScreen = screen;
@@ -3544,6 +3643,7 @@ void task(void*) {
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
+        if (lastUpdatePhase >= 0) forceDraw = true; // remove a cancelled update overlay
         lastUpdatePct = -100; lastUpdatePhase = -1;
 
         // Riding counts as activity even without touching the screen — a bike
@@ -4014,6 +4114,7 @@ void task(void*) {
         };
         if (screenChanged || forceDraw ||
             (!modalHoldsStill && millis() - lastDraw >= 1000)) {
+            const bool forced = screenChanged || forceDraw;
             lastDraw = millis();
             forceDraw = false;
             Screen prevScreen = lastScreen;
@@ -4034,6 +4135,8 @@ void task(void*) {
             // Generous window: power meters are quiet when you stop pedalling.
             constexpr uint32_t kSensorStaleMs = 15000;
             const uint32_t nowMs = millis();
+            static GpsBarsFilter dots;
+            s.statusGpsBars = dots.update(s.gpsFix, s.satellites, nowMs);
             radarExpire(s.radar, nowMs);
             if (s.powerConnected && nowMs - s.powerMs > kSensorStaleMs)
                 s.powerConnected = false;
@@ -4049,8 +4152,23 @@ void task(void*) {
             // Not while a host computer owns the SD card.
             if (s.everHadFix && !usb_storage::hostActive())
                 map_store::ensureForPosition(s.latitude, s.longitude);
+            // Position, tile selection, peer expiry and retries run even
+            // when a cache hit lets us leave the framebuffer untouched.
+            static MapScreenData map;
+            const uint32_t m0 = millis();
+            if (screen == SCREEN_MAP && (!navPrompt || powerOverlay)) {
+                map = {};
+                for (int i = 0; i < 3; ++i) map.stripFields[i] = dash_config::mapField(i);
+                buildMapScreenData(s, map);
+            }
+            const uint32_t m1 = millis();
+            if (unchangedPage(s, map, forced)) {
+                waitForInput();
+                continue;
+            }
+            ++renderedFrames;
             uint8_t* fb = epdc_framebuffer();
-            memset(fb, 0xFF, epd_width() / 2 * epd_height());
+            if (screen != SCREEN_MAP || navPrompt) memset(fb, 0xFF, fbSize);
             bandDrawnThisFrame = false;
             bool pickerThisFrame = false;   // set by the WORKOUT page below
             // While the "Start navigation?" prompt is up, the base screen shows
@@ -4144,7 +4262,7 @@ void task(void*) {
                     drawMeshNotice(fb);
                     break;
                 }
-                case SCREEN_MAP: renderMapScreen(s, fb); break;
+                case SCREEN_MAP: renderMapScreen(s, fb, map, m0, m1); break;
                 case SCREEN_SUMMARY:
                     // Modal: the ride screen stays behind the sheet, scrimmed.
                     ui_render_dashboard(s, routes::navActive(),

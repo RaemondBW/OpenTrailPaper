@@ -537,6 +537,7 @@ EpdRect epd_get_string_rect(const EpdFont* font, const char* string, int x, int 
 
 #include "config.h"
 #include "epd_scan.h"
+#include "epd_pack.h"
 #include "i2c_bus.h"
 #include "diag.h"
 
@@ -551,6 +552,7 @@ uint8_t* g_levels = nullptr;   // 8bpp level indices — what paint() consumes
 // epdiy uses luminance, EPD_Painter uses level indices, and getting this
 // backwards renders everything inverted (it did, on the first hardware run).
 uint8_t g_lut[16];
+PanelPacker packer;
 
 void buildLut() {
     for (int v = 0; v < 16; ++v) {
@@ -591,6 +593,7 @@ bool epdc_begin() {
     memset(g_levels, 0, lvlSize);      // level 0 = white
 
     buildLut();
+    packer.init(g_lut);
 
     // Hand the driver OUR Wire. Not a tidiness point — without this the port
     // hangs on boot, and this was the hang.
@@ -709,8 +712,7 @@ uint8_t* epdc_framebuffer() { return g_fb4; }
 int epdc_grey_levels() { return g_painter ? g_painter->greyLevels() : 0; }
 
 // Expand 4bpp -> 8bpp levels. Two output pixels per input byte, so this is
-// one pass over 259200 bytes. Shared by paint and the dirty-rect scrub, which
-// needs the same 8bpp frame to diff the glass against.
+// one pass over 259200 bytes. The dirty scrub needs these levels to diff the glass.
 static void expandLevels() {
     const uint8_t* src = g_fb4;
     uint8_t* dst = g_levels;
@@ -723,11 +725,7 @@ static void expandLevels() {
     }
 }
 
-// -DEPDC_PAINT_TRACE splits epdc_paint() into its two halves on the console.
-// The boot loop under investigation resets INSIDE this function, and the two
-// halves fail in completely different places: expandLevels() is our own PSRAM
-// loop, paint() is the driver clocking the panel. Without this the trace can
-// only say "somewhere in epdc_paint".
+// Separate time spent preparing pixels from the driver's buffer handoff.
 #ifdef EPDC_PAINT_TRACE
 #define PAINT_TRACE(msg) Serial.printf("[epdc] %lu ms: %s\n", \
                                        (unsigned long)millis(), msg)
@@ -735,22 +733,37 @@ static void expandLevels() {
 #define PAINT_TRACE(msg) ((void)0)
 #endif
 
-// --- Light sleep and the panel driver's I2C ---------------------------------
-//
-// Every paint or clear makes the driver raise the panel rails (PCA9535 control
-// lines + TPS65185 enable, over I2C, on the calling task) and re-arm a
-// countdown; its `panel_idle_off` task ticks that down at 1 Hz and lowers the
-// rails again (more I2C) when it reaches zero. None of that goes through
-// i2cLock(), so PR #83's "hold light sleep off across I2C" never covered it —
-// and a transaction gated by light sleep mid-way leaves the I2C peripheral
-// re-asserting an interrupt it cannot clear. The 2026-09-25 08:07 ride reset
-// (dump memfault-8622fb96…) is core 0 in the level-1 dispatcher straight after
-// the I2C ISR, core 1 idle, on a build that already had #83.
-//
-// So: hold light sleep off from the first drive until the driver has had its
-// idle-off tick — the idle timeout plus a two-second margin for the 1 Hz task
-// phase and the powerOff transaction — re-armed by every drive. Nothing here
-// touches the dependency; it wraps the calls we already make.
+// Painter guards run on the actual drive task, including the scan engine,
+// clear sweeps and rail transitions. Count overlapping intervals just once.
+// PM may be installed later during boot: release only a lock we actually took.
+namespace {
+portMUX_TYPE panelMux = portMUX_INITIALIZER_UNLOCKED;
+unsigned panelDepth = 0;
+int64_t panelStartUs = 0, panelTotalUs = 0;
+}
+
+bool otpPanelBegin() {
+    if (!power_mgmt::busyReady()) return false;
+    power_mgmt::busyAcquire();
+    portENTER_CRITICAL(&panelMux);
+    if (!panelDepth++) panelStartUs = esp_timer_get_time();
+    portEXIT_CRITICAL(&panelMux);
+    return true;
+}
+
+void otpPanelEnd(bool held) {
+    if (!held) return;
+    portENTER_CRITICAL(&panelMux);
+    if (!--panelDepth) panelTotalUs += esp_timer_get_time() - panelStartUs;
+    portEXIT_CRITICAL(&panelMux);
+    power_mgmt::busyRelease();
+}
+
+// Conservative comparison profile: also hold through rail idle-off plus
+// margin. The trial profile relies on the driver guards and HAL I2C wrappers.
+#ifdef OTP_PANEL_DRIVE_LOCK
+static void panelHoldArm() {}
+#else
 namespace {
 #ifndef PANEL_IDLE_OFF_S
 constexpr int kPanelIdleOffS = 5;          // the driver's default (_idle_timeout_s)
@@ -794,6 +807,7 @@ void panelHoldArm() {
     }
 }
 }  // namespace
+#endif
 
 static EpdScan* g_scan = nullptr;
 static bool g_scanOn = false;
@@ -815,7 +829,9 @@ bool epdc_scan_enable(bool on) {
         }
         g_scan = &scan;
     }
-    scanFinish();
+    // Map cache storage can be released when disabling scan. Never
+    // invalidate a water mask still in use by the worker.
+    if (g_scan && !g_scan->waitIdle(2000)) return false;
     g_scanOn = on;
     return true;
 }
@@ -835,6 +851,17 @@ bool epdc_scan_tune(int drivePasses, int prime) {
 }
 
 void epdc_scan_report() {
+    portENTER_CRITICAL(&panelMux);
+    const unsigned depth = panelDepth;
+    const int64_t us = panelTotalUs + (depth ? esp_timer_get_time() - panelStartUs : 0);
+    portEXIT_CRITICAL(&panelMux);
+    Serial.printf("[panel] guarded_us=%lld active=%u extra_hold=%d\n", (long long)us, depth,
+#ifdef OTP_PANEL_DRIVE_LOCK
+                  0
+#else
+                  1
+#endif
+    );
     if (g_scan) g_scan->report();
 }
 
@@ -845,10 +872,16 @@ void epdc_paint() {
         g_scan->post(g_fb4, g_lut);
         return;
     }
-    PAINT_TRACE("expand enter");
-    expandLevels();
-    PAINT_TRACE("expand done, paint enter");
-    g_painter->paint(g_levels);
+    PAINT_TRACE("pack enter");
+    if (g_painter->greyLevels() == 4) {
+        // Reuse the scrub scratch. Painter copies it before returning.
+        packer.pack(g_fb4, g_levels, (size_t)kNativeW * kNativeH / 4);
+        PAINT_TRACE("pack done, paint enter");
+        g_painter->paintPacked(g_levels);
+    } else {
+        expandLevels();
+        g_painter->paint(g_levels);
+    }
     PAINT_TRACE("paint returned");
 }
 
@@ -897,38 +930,15 @@ void epdc_clear_rects(const EpdRect* rects, int count) {
 void epdc_paint_wait() {
     if (!g_painter) return;
     scanFinish();
-    // paintIdle() is paintStage == 0, i.e. the paint task has finished driving
-    // and gone back to waiting. Bounded so a wedged driver can never turn a
-    // power-off into a hang — a truncated farewell screen beats a device that
-    // will not switch off. 6 s is far beyond a full-panel paint (~1.9 s of the
-    // 4x clear at boot is four of them).
-    const uint32_t deadline = millis() + 6000;
-    while (!g_painter->paintIdle() && (int32_t)(millis() - deadline) < 0) {
-        vTaskDelay(pdMS_TO_TICKS(2));
-    }
-    if (!g_painter->paintIdle())
+    if (!g_painter->waitPaintIdle(pdMS_TO_TICKS(6000)))
         Serial.println("[epdc] paint did not finish within 6 s; powering off anyway");
 }
 
-// The driver's idle timer re-arms to `_idle_timeout_s` on every paint, so
-// shortening it here means the farewell paint that follows arms one second rather
-// than five.
 void epdc_power_off_wait() {
-    if (!g_painter) return;
-    // A blind wait, deliberately: the driver exposes no rail-state getter, so
-    // there is nothing to poll. Its `panel_idle_off` task ticks at 1 Hz against
-    // a countdown that every clear/paint re-arms to the idle timeout AT DRIVE
-    // START — and keeps decrementing while the rows are still being clocked.
-    // This used to be paired with a "shorten the timeout to 1 s first" call
-    // made BEFORE the farewell paint, and that was a mid-drive rail cut waiting
-    // for a tick to land: the hard clear and the farewell frame both take
-    // longer than a second, so sometimes the panel powered off before the
-    // shutdown screen finished drawing (and an interrupted clear is how ghosts
-    // get baked in). So nothing shortens the timeout any more; the last paint
-    // arms the default 5 s count, and this waits it out: 5 ticks + up to one
-    // tick of task phase + margin. The task runs at priority 1 and this is the
-    // UI task at 2, so the delay is also what lets it be scheduled at all.
-    vTaskDelay(pdMS_TO_TICKS(6500));
+    // The final neutral latch starts the rail timeout. The caller still
+    // verifies the physical registers after this bounded completion wait.
+    if (g_painter && !g_painter->waitRailsOff(pdMS_TO_TICKS(6500)))
+        Serial.println("[epdc] panel rail timeout");
 }
 
 namespace {
@@ -1053,7 +1063,7 @@ void epdc_clear(int passes) {
     for (int i = 0; i < passes; ++i) {
 #ifdef EPDC_BOOT_WAIT
         // BRING-UP TRACE. EPD_Painter::clear() contains two unbounded waits: a
-        // `while (paintStage == 1) vTaskDelay(1)` spin that only the epd_paint
+        // stage-completion wait that only the epd_paint
         // task can break, and an xSemaphoreTake(_paint_active_sem,
         // portMAX_DELAY). Either hangs setup() forever with no output, so log
         // per pass — "clear 0/4 enter" with no "done" pins the hang on the very

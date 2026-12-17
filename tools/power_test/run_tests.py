@@ -98,11 +98,14 @@ extern "C" bool board_ble_xtal_clock_ready(){return xtalReady;}
 bool sensorUp=false, sensorAllowed=false;
 namespace ble_sensors { bool anyConnected(){return sensorUp;} bool radioBusy(){return hunt;}
  bool sleepAllowed(){return sensorAllowed;} }
-namespace ble_server { bool isPhoneConnected(){return phoneUp;} bool linkRelaxed(){return phoneLong;}
+constexpr unsigned CONFIG_ESP_INT_WDT_TIMEOUT_MS = 300;
+struct { struct { unsigned wdt_stg0_hold = 600; } wdtconfig2; } TIMERG1;
+namespace ble_server { bool linkPending(){return false;} bool isPhoneConnected(){return phoneUp;} bool linkRelaxed(){return phoneLong;}
  bool relaxedSleepAllowed(){return sleepAllowed;} }
 namespace ride_recorder { bool longAutoPaused(){return false;} bool sdMounted(){return true;} }
 namespace usb_storage { bool hostActive(){return false;} }
 bool board_usb_power_present(bool& value) { if(vbusKnown) value=vbus; return vbusKnown; }
+void power_mgmt::sleepStatsMax(uint32_t& ms, uint32_t& calls){ms=calls=0;}
 void power_mgmt::sleepStats(uint32_t& ok,uint32_t& rejected,uint64_t& us){ok=rejected=0;us=0;}
 ''' + production('power_mgmt.cpp') + r'''
 int main(int argc,char** argv) {
@@ -200,6 +203,7 @@ struct FakeSD {
  bool mkdir(const char*){return true;}
  File open(const char*,int){++opens;return File{openOk};}
 } SD;
+bool sdExists(const char* path) { return SD.exists(path); }
 struct Preferences {
  bool begin(const char*,bool){return true;}
  size_t getBytesLength(const char*){return flash.size();}
@@ -328,7 +332,9 @@ print('Serial SD decoder interleaving/gap/overlap/truncation checks passed')
 spec = importlib.util.spec_from_file_location('epd_idle_patch', ROOT / 'tools/epd_idle_patch.py')
 epd_patch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(epd_patch)
-epd = ROOT / '.pio/libdeps/t5s3-painter-ble-xtal/EPD Painter/src'
+epd = ROOT / '.pio/libdeps/t5s3-painter/EPD Painter/src'
+if not epd.exists():
+    epd = ROOT / '.pio/libdeps/t5s3-painter-ble-xtal/EPD Painter/src'
 header, source = epd_patch.patched((epd / 'EPD_Painter.h').read_text(), (epd / 'EPD_Painter.cpp').read_text())
 assert epd_patch.patched(header, source) == (header, source)
 assert source.count('xSemaphoreGive(_paint_work_sem);') == 6

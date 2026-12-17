@@ -822,12 +822,19 @@ int forEachPoi(const uint8_t* b, size_t len, PoiVisitor fn, void* ctx) {
 void geoToScreen(double lat, double lon, double centerLat, double centerLon,
                  float metersPerPixel, int centerX, int centerY,
                  float rotateDeg, int16_t& sx, int16_t& sy) {
-    double kxl = 111320.0 * cos(centerLat * M_PI / 180.0);
+    ScreenProjection(centerLat, centerLon, metersPerPixel, centerX, centerY, rotateDeg)
+        .project(lat, lon, sx, sy);
+}
+
+ScreenProjection::ScreenProjection(double lat, double lon, float mpp, int x, int y, float deg)
+    : centerLat(lat), centerLon(lon), kxl(111320.0 * cos(lat * M_PI / 180.0)),
+      metersPerPixel(mpp), rc(cosf(deg * (float)M_PI / 180.0f)),
+      rs(sinf(deg * (float)M_PI / 180.0f)), centerX(x), centerY(y), rotate(deg != 0) {}
+
+void ScreenProjection::project(double lat, double lon, int16_t& sx, int16_t& sy) const {
     float x = centerX + (float)((lon - centerLon) * kxl / metersPerPixel);
     float y = centerY - (float)((lat - centerLat) * 110540.0 / metersPerPixel);
-    if (rotateDeg != 0) {
-        float rc = cosf(rotateDeg * (float)M_PI / 180.0f);
-        float rs = sinf(rotateDeg * (float)M_PI / 180.0f);
+    if (rotate) {
         float dx = x - centerX, dy = y - centerY;
         x = centerX + dx * rc - dy * rs;
         y = centerY + dx * rs + dy * rc;

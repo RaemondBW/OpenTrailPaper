@@ -63,7 +63,8 @@ bool EpdScan::begin() {
     mail_ = (uint8_t*)heap_caps_malloc(kPlaneBytes, MALLOC_CAP_SPIRAM);
     eraseTarget_ = (uint8_t*)heap_caps_malloc(kPlaneBytes, MALLOC_CAP_SPIRAM);
     mailLock_ = xSemaphoreCreateMutex();
-    if (!mail_ || !eraseTarget_ || !mailLock_) return false;
+    completed_ = xSemaphoreCreateBinary();
+    if (!mail_ || !eraseTarget_ || !mailLock_ || !completed_) return false;
 
     // Where and how high the driver runs its own paint task, because this is doing
     // the same job. Pass timing is what the look depends on.
@@ -73,11 +74,10 @@ bool EpdScan::begin() {
 // Call with mailLock_ held.
 void EpdScan::pack(const uint8_t* fb4, const uint8_t* levels) {
     if (packFor_ != levels) {
-        for (int b = 0; b < 256; ++b) pack_[b] = (uint8_t)((levels[b & 0x0F] << 2) | levels[b >> 4]);
+        packer_.init(levels);
         packFor_ = levels;
     }
-    for (size_t i = 0; i < kPlaneBytes; ++i)
-        mail_[i] = (uint8_t)((pack_[fb4[i * 2]] << 4) | pack_[fb4[i * 2 + 1]]);
+    packer_.pack(fb4, mail_, kPlaneBytes);
 }
 
 void EpdScan::post(const uint8_t* fb4, const uint8_t* levels) {
@@ -94,8 +94,7 @@ void EpdScan::eraseBits(const uint8_t* bits) {
     eraseWanted_ = true;
     xSemaphoreGive(mailLock_);
     xTaskNotifyGive(task_);
-    const uint32_t start = millis();
-    while (eraseWanted_ && millis() - start < 2000) vTaskDelay(pdMS_TO_TICKS(2));
+    if (!waitIdle(2000)) Serial.println("[epdc] scan erase timeout");
 }
 
 void EpdScan::eraseDirty(const uint8_t* fb4, const uint8_t* levels, int tolerance) {
@@ -106,15 +105,15 @@ void EpdScan::eraseDirty(const uint8_t* fb4, const uint8_t* levels, int toleranc
     eraseWanted_ = true;
     xSemaphoreGive(mailLock_);
     xTaskNotifyGive(task_);
-    const uint32_t start = millis();
-    while (eraseWanted_ && millis() - start < 2000) vTaskDelay(pdMS_TO_TICKS(2));
+    if (!waitIdle(2000)) Serial.println("[epdc] scan erase timeout");
 }
 
 bool EpdScan::waitIdle(uint32_t timeoutMs) {
     const uint32_t start = millis();
     while (mailFull_ || eraseWanted_ || driving_) {
-        if (millis() - start > timeoutMs) return false;
-        vTaskDelay(pdMS_TO_TICKS(2));
+        const uint32_t elapsed = millis() - start;
+        if (elapsed >= timeoutMs) return false;
+        xSemaphoreTake(completed_, pdMS_TO_TICKS(timeoutMs - elapsed));
     }
     return true;
 }
@@ -240,6 +239,7 @@ void EpdScan::task() {
             if (erasing) eraseWanted_ = false;
             xSemaphoreGive(painter_._paint_active_sem);
             driving_ = false;
+            xSemaphoreGive(completed_);
 
             // Everything else on this core gets its turn between frames, with the panel
             // floated so no pixel's dose depends on how long that takes. Without this a
