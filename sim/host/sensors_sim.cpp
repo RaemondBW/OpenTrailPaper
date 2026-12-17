@@ -50,6 +50,7 @@ const NimBLEUUID kPwrSvc((uint16_t)0x1818), kPwrChr((uint16_t)0x2A63);
 const NimBLEUUID kCscSvc((uint16_t)0x1816), kCscChr((uint16_t)0x2A5B), kCscFeat((uint16_t)0x2A5C);
 const NimBLEUUID kRadarSvc("6a4e3200-667b-11e3-949a-0800200c9a66");
 const NimBLEUUID kRadarChr("6a4e3203-667b-11e3-949a-0800200c9a66");
+const NimBLEUUID kBat((uint16_t)0x180F), kLevel((uint16_t)0x2A19);
 const NimBLEUUID kDis((uint16_t)0x180A), kMfr((uint16_t)0x2A29), kModel((uint16_t)0x2A24);
 
 std::shared_ptr<simble::SimRemoteChar> addChar(simble::SimPeripheral& p, const NimBLEUUID& svc,
@@ -239,12 +240,20 @@ std::string sensorCommand(const json::Value& r) {
     if (!s) {
         s = make(kind, addr, r.str("name", defaultName(kind)), r.str("make", "Sim"), r.str("model", defaultName(kind)),
                  r.has("feature") ? (r["feature"].type == json::Value::Null ? -1 : (int)r.num("feature")) : -2);
+        if (r.has("battery")) {
+            const auto flags = NIMBLE_PROPERTY::READ |
+                (r.boolean("battery_notify", true) ? NIMBLE_PROPERTY::NOTIFY : 0);
+            addChar(*s->per, kBat, kLevel, flags, std::string(1, (char)(int)r.num("battery")));
+        }
         {
             std::lock_guard<std::mutex> lk(simble::peripheralsMutex());
             simble::peripherals().push_back(s->per);
         }
         std::lock_guard<std::mutex> lk(g_m);
         g_sensors.push_back(s);
+    } else if (r.has("battery")) {
+        const uint8_t pct = (uint8_t)r.num("battery");
+        simble::peripheralNotify(s->per, kBat, kLevel, &pct, 1);
     }
     {
         std::lock_guard<std::mutex> lk(simble::peripheralsMutex());
@@ -323,6 +332,7 @@ std::string sensorStateCommand(const json::Value&) {
         for (int i = 0; i < settings::sensorAddrCount(k); ++i)
             o << (i ? "," : "") << json::esc(settings::sensorAddrAt(k, i));
         o << "],\"live\":" << json::esc(ls[k].liveAddr) << ",\"name\":" << json::esc(ls[k].name)
+          << ",\"battery_pct\":" << (ls[k].batteryPct == ble_sensors::BATTERY_UNKNOWN ? -1 : (int)ls[k].batteryPct)
           << ",\"connected\":" << (ls[k].connected ? "true" : "false") << "}";
     }
     o << "]";

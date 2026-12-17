@@ -9,7 +9,6 @@ standard Heart Rate, Cycling Power and CSC packets, so everything from the
 scan to the decode is the firmware's own code."""
 import time
 
-import pytest
 
 from conftest import TIME_SCALE, paired_phone
 from otpsim import LinkClient, fit, pb
@@ -92,11 +91,6 @@ def test_forgetting_a_sensor_from_the_app_drops_it_for_good(device, link):
     link.request(sensors=pb.SensorCommand(op=pb.SENSOR_OP_SCAN_STOP))
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: onSensors FORGET (src/link.cpp) answers with sendSensorList right after ble_sensors::forget "
-    "has only *asked* for the disconnect; Sensor::connected is cleared later in the client's "
-    "onDisconnect, so the answer lists the forgotten strap as connected — and with the scan "
-    "stopped no further list comes, so the app's Sensors sheet shows it 'Connected' until reopened"))
 def test_the_answer_to_forget_no_longer_lists_the_strap_as_connected(device, link):
     addr = add_and_pair(device, link, "hr", bpm=141)
     eventually(lambda: listed(link, addr), lambda r: r and r.connected, "the strap never connected", 20)
@@ -110,10 +104,6 @@ def test_pairing_without_an_address_is_a_bad_request(link):
     assert r.WhichOneof("body") == "result" and r.result.code == pb.RESULT_BAD_REQUEST, r
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: pairCandidate (src/ble_sensors.cpp) disconnects the live strap to switch to the newly "
-    "paired one, but the scan callback takes the first paired address it hears — the old strap, "
-    "still in range — so the rider who pairs a new strap keeps getting the old one's heart rate"))
 def test_a_newly_paired_strap_takes_over_from_the_one_in_range(device, link):
     """pairCandidate: 'Switch to the newly paired device now if a different
     one is up.' The old strap stays paired (pairing ADDS: the trainer strap
@@ -208,10 +198,6 @@ def test_the_3s_power_average_follows_the_rider_and_decays(device, link):
     eventually(lambda: state(device), lambda s: s["power3s_w"] == 0, "the 3 s average never decayed to 0", 4.5)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: markDisconnected (src/ble_sensors.cpp) clears power for KIND_POWER but not the cadence "
-    "onPowerNotify derives from the meter's crank data, so a dropped power meter leaves its last "
-    "cadence live on the dashboard, the app and every FIT record for 15 s (until the staleness sweep)"))
 def test_a_power_meter_that_drops_out_takes_its_cadence_with_it(device, link):
     """A power meter with crank data is the cadence sensor too (bdbec8d).
     When its link drops the POWER field greys at once; CADENCE, from the
@@ -225,11 +211,6 @@ def test_a_power_meter_that_drops_out_takes_its_cadence_with_it(device, link):
                    "cadence from the vanished power meter is still shown", 3)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: the power meter's crank state (crankFromPower in src/ble_sensors.cpp) is never reset on "
-    "reconnect, unlike the CSC links' (connectSensor resets crankFromCsc), so a meter that comes "
-    "back with its counters restarted (battery change, reboot) shows a 254 rpm cadence spike that "
-    "is also written to the ride file"))
 def test_a_power_meter_back_with_reset_counters_shows_no_cadence_spike(device, link):
     pw = add_and_pair(device, link, "power", watts=200, cadence=85)
     eventually(lambda: state(device), lambda s: 80 <= s["cadence_rpm"] <= 90, "no cadence from the meter", 20)
@@ -487,3 +468,40 @@ def test_an_indoor_ride_on_a_wheel_sensor_records_distance_and_speed(device, lin
     assert 7.3 < per_s < 9.4, "distance grew %.1f m per second at 30 km/h (8.3)" % per_s
     ses = fit.session(data)
     assert abs(ses["total_distance_m"] - dists[-1]) < 20, (ses, dists[-1])
+
+
+def test_missing_bike_sensor_expires_but_ride_strap_returns_after_cafe(device, link):
+    """A remembered meter stayed at home. A live strap sleeps at a long stop."""
+    meter = add_and_pair(device, link, "power", watts=165)
+    eventually(lambda: state(device), lambda s: s["power_connected"], "no meter", 20)
+    device.remove_sensor(meter)
+    strap = add_and_pair(device, link, "hr", bpm=130)
+    eventually(lambda: state(device), lambda s: s["hr_bpm"] == 130, "no strap", 20)
+    start_ride(device)
+    device.set_speed(15)
+    device.wait_status(lambda s: s["ride"]["elapsed_s"] >= 315, timeout=60 * TIME_SCALE)
+    # Observe for more than a complete 30 s scan cycle.
+    def quiet_for(seconds):
+        start = device.status()["uptime_ms"]
+        while True:
+            s = device.status()
+            assert not s["ble"]["scanning"], "unexpected automatic scan"
+            if s["uptime_ms"] - start >= seconds * 1000:
+                return
+            time.sleep(0.06)
+    quiet_for(35)
+    device.gps(37.77, -122.45, speed_kmh=0)
+    paused = device.wait_status(lambda s: s["ride"]["paused"], timeout=15 * TIME_SCALE)
+    device.wait_status(lambda s: s["uptime_ms"] - paused["uptime_ms"] > 135000,
+                       timeout=30 * TIME_SCALE)
+    device.remove_sensor(strap)
+    eventually(lambda: state(device), lambda s: not s["hr_connected"], "strap still connected", 10)
+    device.sensor("hr", addr=strap, bpm=139)
+    quiet_for(35)
+    assert not state(device)["hr_connected"]
+    device.set_speed(2)
+    device.gps(37.77, -122.45, speed_kmh=20)
+    device.wait_status(lambda s: not s["ride"]["paused"], timeout=15 * TIME_SCALE)
+    eventually(lambda: state(device), lambda s: s["hr_bpm"] == 139, "strap did not return", 15)
+    device.set_speed(10)
+    quiet_for(35)

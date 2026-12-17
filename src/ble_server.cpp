@@ -28,6 +28,8 @@
 #include "media.h"
 #include "ams_client.h"
 #include "ble_interval_policy.h"
+#include "power_mgmt.h"
+#include "sleep_recovery.h"
 #include "ble_pair_guard.h"
 #include "sd_bus.h"
 #include "tile_versions.h"
@@ -93,18 +95,20 @@ int requestPhoneInterval(uint16_t handle, bool slow, const char* reason) {
 // Refreshed by the BLE task, including during long outgoing transfers.
 volatile bool linkIntervalLong = false;
 
-// Legacy internal-RC clock tests lost the phone even at 150–300 ms (2026-08-19).
-// Keep the per-boot experiment and three-timeout fallback. MAIN_XTAL builds
-// below opt in after the private controller adapter fixes the sleep clock.
-volatile int relaxedDropCount = 0;
+// NimBLE callbacks, the server task, PM and the console share this state.
+// Never call PM, log or take a driver lock inside the critical section.
+portMUX_TYPE phoneSleepMux = portMUX_INITIALIZER_UNLOCKED;
 #ifdef PM_BLE_XTAL
-// Separate test build: the matching IDF controller adapter retains MAIN_XTAL.
-// Automatic sleep may preserve the phone at any negotiated interval; the
-// timeout latch below still falls back to the awake policy for this boot.
-volatile bool relaxedSleepOk = true;
+PhoneSleepRecovery phoneSleep(true);
 #else
-volatile bool relaxedSleepOk = false;
+PhoneSleepRecovery phoneSleep(false);
 #endif
+uint32_t successfulSleeps() {
+    uint32_t calls, rejected;
+    uint64_t us;
+    power_mgmt::sleepStats(calls, rejected, us);
+    return calls;
+}
 volatile bool otaRebootPending = false;
 SemaphoreHandle_t sharedLocMutex = nullptr;
 volatile bool phoneClockSet = false;   // applyPhoneLocation set the system clock    // ble_shared::applyPhoneLocation
@@ -1171,6 +1175,18 @@ void servicePhoneInterval() {
     linkIntervalLong = interval >= 80;
     uint32_t quietMs = now - lastBulkMs.load();
     auto request = policy.update(now, quietMs, ble_server::updateInProgress(), interval);
+#ifdef PM_BLE_XTAL
+    // A retry requires a measured relaxed interval on the same admitted
+    // link. Updates and bulk traffic restart the stability timer.
+    const bool idle = linkIntervalLong && policy.wantsRelaxed();
+    const uint32_t calls = idle ? successfulSleeps() : 0;
+    const uint16_t handle = info.getConnHandle();
+    portENTER_CRITICAL(&phoneSleepMux);
+    const bool rearmed = phoneConnected && currentEpoch == phoneConnectionEpoch.load() &&
+                         handle == linkHandle && phoneSleep.service(now, calls, idle);
+    portEXIT_CRITICAL(&phoneSleepMux);
+    if (rearmed) diag::log("ble: stable idle phone, retrying connected sleep");
+#endif
     if (request != BleIntervalPolicy::Request::None) {
         requestPhoneInterval(info.getConnHandle(), request == BleIntervalPolicy::Request::Relaxed,
                              request == BleIntervalPolicy::Request::Relaxed ? "idle" : "bulk traffic");
@@ -1453,9 +1469,13 @@ class ServerCb : public NimBLEServerCallbacks {
         // A key refresh on an admitted link raises another authentication-
         // complete event; the link (and its phone-link session) carries on.
         if (linkAdmitted && phoneConnected) return;
-        linkAdmitted = true;
-        phoneConnected = true;
+        const uint32_t calls = successfulSleeps();
+        portENTER_CRITICAL(&phoneSleepMux);
+        phoneSleep.admit(calls);
         ++phoneConnectionEpoch;
+        phoneConnected = true;
+        linkAdmitted = true;
+        portEXIT_CRITICAL(&phoneSleepMux);
         phone_link::onAdmitted();   // a fresh link session (no Hello yet)
         noteBulk();
         requestPhoneInterval(info.getConnHandle(), false, "admitted");
@@ -1585,29 +1605,32 @@ class ServerCb : public NimBLEServerCallbacks {
         // A refused stranger reconnects every few hundred ms; its drops are
         // already counted in kickLink's rate-limited line.
         if (!linkRefused) diag::log("phone disconnected (reason %d)", reason);
-        // A supervision timeout (520) while the CPU was allowed to sleep on the
-        // relaxed link is the experiment's failure signature — count it, and
-        // pull the plug after three. Other reasons (531 = the app closed the
-        // link on purpose) say nothing about sleep and don't count.
-        bool sleepEligibleInterval = linkIntervalLong;
-#ifdef PM_BLE_XTAL
-        sleepEligibleInterval = true;
-#endif
-        uint32_t slept, rejected; uint64_t sleepUs;
-        power_mgmt::sleepStats(slept, rejected, sleepUs);
-        if (!linkRefused)
-            diag::log("ble disconnect: interval_long=%d sleep_allowed=%d successful_sleep_calls=%lu",
-                      linkIntervalLong, relaxedSleepOk, (unsigned long)slept);
-        if (reason == 520 && sleepEligibleInterval && relaxedSleepOk) {
-            if (++relaxedDropCount >= 3) {
-                relaxedSleepOk = false;
-                diag::log("ble: light sleep with phone DISABLED "
-                          "(3 supervision timeouts while connected sleep allowed)");
-            }
-        }
+        // A timeout while charging or with sleep held off is not evidence
+        // against connected sleep. Ignore unauthenticated and refused links.
         const bool refused = linkRefused;
-        linkIntervalLong = false;
+        const uint32_t calls = successfulSleeps(), now = millis();
+        portENTER_CRITICAL(&phoneSleepMux);
+        const bool allowed = phoneSleep.allowed();
+        const uint32_t linkSleeps = phoneSleep.sleeps(calls);
+        phoneSleep.disconnect(now, calls, linkAdmitted && !refused && reason == 520);
+        const bool tripped = allowed && !phoneSleep.allowed();
+        const unsigned strikes = phoneSleep.strikes();
+        const uint32_t cooldown = phoneSleep.cooldownMs();
         phoneConnected = false;
+        portEXIT_CRITICAL(&phoneSleepMux);
+        if (!refused)
+            diag::log("ble disconnect: interval_long=%d sleep_allowed=%d successful_sleep_calls=%lu link_sleeps=%lu strikes=%u",
+                      linkIntervalLong, allowed, (unsigned long)calls, (unsigned long)linkSleeps, strikes);
+        if (tripped) {
+#ifdef PM_BLE_XTAL
+            diag::log("ble: phone sleep held after timeouts, retry after %lus stable idle",
+                      (unsigned long)(cooldown / 1000));
+#else
+            (void)cooldown;
+            diag::log("ble: phone sleep held after timeouts, legacy clock requires manual rearm");
+#endif
+        }
+        linkIntervalLong = false;
         events::ack().post();
         linkUp = false;
         linkAdmitted = false;
@@ -2719,10 +2742,17 @@ bool isPhoneConnected() { return phoneConnected; }
 bool linkPending() { return linkUp && !linkAdmitted && !linkRefused; }
 unsigned long phoneConnectionId() { return phoneConnectionEpoch.load(); }
 bool linkRelaxed() { return linkIntervalLong; }
-bool relaxedSleepAllowed() { return relaxedSleepOk; }
+bool relaxedSleepAllowed() {
+    portENTER_CRITICAL(&phoneSleepMux);
+    const bool allowed = phoneSleep.allowed();
+    portEXIT_CRITICAL(&phoneSleepMux);
+    return allowed;
+}
 void setRelaxedSleepExperiment(bool on) {
-    relaxedDropCount = 0;   // a re-armed run gets a fresh three strikes
-    relaxedSleepOk = on;
+    const uint32_t calls = successfulSleeps();
+    portENTER_CRITICAL(&phoneSleepMux);
+    phoneSleep.configure(on, calls);
+    portEXIT_CRITICAL(&phoneSleepMux);
     diag::log("ble: light-sleep-with-phone experiment %s", on ? "ARMED" : "off");
 }
 

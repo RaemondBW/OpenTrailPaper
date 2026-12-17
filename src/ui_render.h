@@ -11,6 +11,7 @@
 
 #include "epdiy.h"
 #include "dash_layout.h"
+#include "ble_sensors.h"
 
 struct RideState;
 struct RideSummary;
@@ -201,6 +202,8 @@ void dashFieldValue(uint8_t field, const RideState& s, char* val, size_t valCap,
                     const char** unit);
 bool dashFieldAvailable(uint8_t field, const RideState& s);
 void ui_render_radar(const RideState& s, const EpdRect& rect, uint8_t* fb);
+// 0 = no warning, 1 = low, 2 = critical. Used by the renderer and its frame cache.
+uint8_t dashBatteryWarning(uint8_t field, const RideState& s);
 // The WIDEST string a field can produce — what type is sized against, so a
 // value crossing a digit boundary can never resize its cell mid-ride.
 const char* dashSizingHint(uint8_t field);
@@ -246,7 +249,7 @@ struct MenuInfo {
     bool sdOk = false;
     int rideCount = 0;
     uint32_t sdFreeMB = 0;
-    bool hr = false, pwr = false, cad = false, radar = false, spd = false;
+    ble_sensors::BatteryLevels sensorBatteries;
     uint8_t batteryPercent = 0;
     double rideDistanceM = 0;
     uint32_t rideElapsedS = 0;

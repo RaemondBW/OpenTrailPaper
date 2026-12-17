@@ -50,6 +50,7 @@ typedef enum _otp_link_Feature {
     otp_link_Feature_FEATURE_UNPAIR = 28, /* Unpair */
     otp_link_Feature_FEATURE_SEGMENTS = 29, /* TARGET_SEGMENTS, GetSegments / SegmentsInfo */
     otp_link_Feature_FEATURE_SHOW_PAGE = 30, /* ShowPage */
+    otp_link_Feature_FEATURE_SENSOR_BATTERIES = 31, /* RideState.sensor_batteries and the sensors dashboard tile */
     /* Phone-side features (listed in Hello): */
     otp_link_Feature_FEATURE_MEDIA_COMMAND_HANDLER = 64 /* phone acts on device MediaCommand pushes (no AMS) */
 } otp_link_Feature;
@@ -271,6 +272,7 @@ typedef struct _otp_link_LiveSubscribe {
     otp_link_LiveTopic topics[16];
 } otp_link_LiveSubscribe;
 
+typedef PB_BYTES_ARRAY_T(5) otp_link_RideState_sensor_batteries_t;
 typedef struct _otp_link_RideState {
     bool fix;
     bool recording;
@@ -311,6 +313,12 @@ typedef struct _otp_link_RideState {
  before it was reported. */
     bool has_show_offline;
     bool show_offline;
+    /* In kind order (HR, power, cadence/CSC, radar, speed), one byte per link.
+ 0..100 = %, 254 = disconnected, 255 = connected with no reading.
+ Omitted when no sensors are connected or the phone lacks the feature. */
+    otp_link_RideState_sensor_batteries_t sensor_batteries;
+    /* Distinguish pedal cadence from a separate cadence sensor. */
+    bool cadence_from_power;
 } otp_link_RideState;
 
 typedef struct _otp_link_Lap {
@@ -585,7 +593,7 @@ typedef struct _otp_link_GetMapLayers {
 } otp_link_GetMapLayers;
 
 typedef struct _otp_link_MapLayers {
-    uint32_t mask; /* b0 bike routes, b1 cycleways & lanes, b2 water, b3 toilets, b4 repair, b5 bike shops */
+    uint32_t mask; /* b0 bike routes, b1 cycleways & lanes, b2 water, b3 toilets, b4 repair, b5 bike shops, b6 street names */
 } otp_link_MapLayers;
 
 typedef struct _otp_link_GetDash {
@@ -1119,7 +1127,7 @@ extern "C" {
 #define otp_link_Settings_init_default           {false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0}
 #define otp_link_LiveSubscribe_init_default      {0, {_otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN}}
 #define otp_link_LiveFrame_init_default          {0, false, otp_link_RideState_init_default, false, otp_link_StopwatchState_init_default, false, otp_link_ViewState_init_default, false, otp_link_Position_init_default, false, otp_link_Radar_init_default, false, otp_link_MusicState_init_default}
-#define otp_link_RideState_init_default          {0, 0, 0, 0, 0, 0, 0, false, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, 0, 0, 0, false, 0, false, 0, 0, false, 0, 0, 0, 0, _otp_link_SdCard_MIN, false, 0}
+#define otp_link_RideState_init_default          {0, 0, 0, 0, 0, 0, 0, false, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, 0, 0, 0, false, 0, false, 0, 0, false, 0, 0, 0, 0, _otp_link_SdCard_MIN, false, 0, {0, {0}}, 0}
 #define otp_link_StopwatchState_init_default     {0, 0, 0, 0, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, {otp_link_Lap_init_default, otp_link_Lap_init_default, otp_link_Lap_init_default, otp_link_Lap_init_default, otp_link_Lap_init_default, otp_link_Lap_init_default, otp_link_Lap_init_default, otp_link_Lap_init_default, otp_link_Lap_init_default, otp_link_Lap_init_default}}
 #define otp_link_Lap_init_default                {0, 0, false, 0, false, 0, false, 0}
 #define otp_link_ViewState_init_default          {false, 0, 0, _otp_link_Screen_MIN}
@@ -1199,7 +1207,7 @@ extern "C" {
 #define otp_link_Settings_init_zero              {false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0}
 #define otp_link_LiveSubscribe_init_zero         {0, {_otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN, _otp_link_LiveTopic_MIN}}
 #define otp_link_LiveFrame_init_zero             {0, false, otp_link_RideState_init_zero, false, otp_link_StopwatchState_init_zero, false, otp_link_ViewState_init_zero, false, otp_link_Position_init_zero, false, otp_link_Radar_init_zero, false, otp_link_MusicState_init_zero}
-#define otp_link_RideState_init_zero             {0, 0, 0, 0, 0, 0, 0, false, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, 0, 0, 0, false, 0, false, 0, 0, false, 0, 0, 0, 0, _otp_link_SdCard_MIN, false, 0}
+#define otp_link_RideState_init_zero             {0, 0, 0, 0, 0, 0, 0, false, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, 0, 0, 0, false, 0, false, 0, 0, false, 0, 0, 0, 0, _otp_link_SdCard_MIN, false, 0, {0, {0}}, 0}
 #define otp_link_StopwatchState_init_zero        {0, 0, 0, 0, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, {otp_link_Lap_init_zero, otp_link_Lap_init_zero, otp_link_Lap_init_zero, otp_link_Lap_init_zero, otp_link_Lap_init_zero, otp_link_Lap_init_zero, otp_link_Lap_init_zero, otp_link_Lap_init_zero, otp_link_Lap_init_zero, otp_link_Lap_init_zero}}
 #define otp_link_Lap_init_zero                   {0, 0, false, 0, false, 0, false, 0}
 #define otp_link_ViewState_init_zero             {false, 0, 0, _otp_link_Screen_MIN}
@@ -1323,6 +1331,8 @@ extern "C" {
 #define otp_link_RideState_time_valid_tag        24
 #define otp_link_RideState_sd_card_tag           25
 #define otp_link_RideState_show_offline_tag      26
+#define otp_link_RideState_sensor_batteries_tag  27
+#define otp_link_RideState_cadence_from_power_tag 28
 #define otp_link_Lap_number_tag                  1
 #define otp_link_Lap_split_ms_tag                2
 #define otp_link_Lap_speed_dkmh_tag              3
@@ -1861,7 +1871,9 @@ X(a, STATIC,   SINGULAR, BOOL,     radar_connected,  22) \
 X(a, STATIC,   SINGULAR, BOOL,     radar_live,       23) \
 X(a, STATIC,   SINGULAR, BOOL,     time_valid,       24) \
 X(a, STATIC,   SINGULAR, UENUM,    sd_card,          25) \
-X(a, STATIC,   OPTIONAL, BOOL,     show_offline,     26)
+X(a, STATIC,   OPTIONAL, BOOL,     show_offline,     26) \
+X(a, STATIC,   SINGULAR, BYTES,    sensor_batteries,  27) \
+X(a, STATIC,   SINGULAR, BOOL,     cadence_from_power,  28)
 #define otp_link_RideState_CALLBACK NULL
 #define otp_link_RideState_DEFAULT NULL
 
@@ -2590,7 +2602,7 @@ extern const pb_msgdesc_t otp_link_SegmentsInfo_msg;
 #define otp_link_Hello_size                      116
 #define otp_link_Lap_size                        30
 #define otp_link_ListRequest_size                2
-#define otp_link_LiveFrame_size                  616
+#define otp_link_LiveFrame_size                  628
 #define otp_link_LiveSubscribe_size              32
 #define otp_link_Maneuver_size                   61
 #define otp_link_MapCoverageList_size            640
@@ -2628,7 +2640,7 @@ extern const pb_msgdesc_t otp_link_SegmentsInfo_msg;
 #define otp_link_Position_size                   22
 #define otp_link_Radar_size                      50
 #define otp_link_Result_size                     83
-#define otp_link_RideState_size                  119
+#define otp_link_RideState_size                  130
 #define otp_link_RouteFinish_size                0
 #define otp_link_RouteManeuvers_size             1008
 #define otp_link_SegmentsInfo_size               14

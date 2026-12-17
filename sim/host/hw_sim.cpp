@@ -30,6 +30,7 @@ namespace power_mgmt {
 bool prepare() { return true; }
 bool begin() { return true; }
 void requestSleep(bool) {}
+void setGpsRxHold(bool) {}
 void report() { Serial.println("[pm] sim: no power management"); }
 void tick() {}
 void busyAcquire() {}
@@ -88,6 +89,8 @@ void selfTest() {}
 }
 
 namespace gps_rx_guard {
+void onReceive() {}
+void widenLead() {}
 void begin() {}
 void tick(bool) {}
 bool beforeSleep() { return true; }

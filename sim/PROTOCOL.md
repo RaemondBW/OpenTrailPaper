@@ -172,6 +172,12 @@ track do not, so a test sets them again after a reset.
 
 ## Virtual sensors
 
+Pass `battery` on the first `sensor` command to expose Battery Level
+(0x180F / 0x2A19). Subsequent values update it and notify subscribers.
+Set `battery_notify: false` at creation for a read-only sensor. Omit
+`battery` to simulate a sensor without the service. The `sensor_state`
+link field `battery_pct` is the firmware reading, or -1 if unknown.
+
 `sensor` creates a peripheral the first time an `addr` is used (each kind has
 a default address) and updates it after. It advertises its kind's service
 and a Device Information service (`make`, `model`), and while the device is

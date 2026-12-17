@@ -635,7 +635,7 @@ private fun MapStripSection(config: DashConfig, onPick: (Int, String) -> Unit) {
                 )
             }
             DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-                DashField.all.filter { it.id != "radar" }.forEach { f ->
+                DashField.all.filter { it.id != "radar" && it.id != "sensors" }.forEach { f ->
                     DropdownMenuItem(
                         text = { Text(f.label, style = TypeScale.body) },
                         onClick = { open = false; onPick(slot, f.id) },

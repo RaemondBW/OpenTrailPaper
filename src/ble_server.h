@@ -44,7 +44,8 @@ void reportInterval();
 void requestFastInterval();
 
 // Per-boot connected-sleep experiment. Default off on legacy clock builds,
-// on with MAIN_XTAL; three supervision timeouts disable it for this boot.
+// on with MAIN_XTAL. Clustered timeouts after sleep trigger a temporary
+// hold on MAIN_XTAL. Explicit off always requires an explicit rearm.
 bool relaxedSleepAllowed();
 void setRelaxedSleepExperiment(bool on);
 

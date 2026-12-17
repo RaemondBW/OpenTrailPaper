@@ -137,9 +137,15 @@ int main(int argc,char** argv) {
   power_mgmt::requestSleep(false); power_mgmt::tick(); assert(!configured);
   char state[64]; power_mgmt::stateStr(state,sizeof(state));
   assert(strstr(state,"disabled")); power_mgmt::stateStr(nullptr,0);
+  power_mgmt::setGpsRxHold(true); power_mgmt::tick(); assert(locks[0]->count==1);
+  power_mgmt::stateStr(state,sizeof(state)); assert(strstr(state,"gpsrx"));
+  power_mgmt::setGpsRxHold(false); power_mgmt::tick(); assert(!configured);
   // Re-arm while USB guard is held, as happens through the console.
   vbus=true; power_mgmt::tick(); power_mgmt::requestSleep(true);
   power_mgmt::tick(); assert(configured);
+  power_mgmt::setGpsRxHold(true); power_mgmt::tick();
+  power_mgmt::setGpsRxHold(false); power_mgmt::tick(); assert(locks[0]->count==1);
+  vbus=false; power_mgmt::tick(); assert(locks[0]->count==0);
 #ifdef PM_BLE_XTAL
   vbus=false; phoneUp=true; sleepAllowed=true; phoneLong=false; xtalReady=true;
   power_mgmt::tick(); assert(locks[0]->count==0); // fast phone may sleep
@@ -451,6 +457,8 @@ int main() {
 subprocess.run([str(build('gps-sentence-audit', audit_test))], check=True)
 print('GPS sentence checksum/truncation/epoch-gap/duplicate/day-wrap checks passed')
 
+subprocess.run([str(build('sleep-recovery', (ROOT / 'tools/power_test/test_recovery.cpp').read_text()))], check=True)
+
 rx_guard_test = common + r'''
 #include "gps_rx_guard.h"
 #define PM_GPS_RX_GUARD 1
@@ -502,6 +510,45 @@ int main(int argc,char** argv) {
  gps_rx_guard::tick(true); assert(skipCallback());
  microsNow=5*QUIET_US; gps_rx_guard::tick(false); assert(!skipCallback());
  gps_rx_guard::afterSleep(); assert(!skipCallback());
+#ifdef OTP_GPS_PREWAKE
+ // Train on two 1 Hz epochs with multiple FIFO batches per epoch.
+ gps_rx_guard::begin();
+ microsNow=1000000; gps_rx_guard::onReceive();
+ microsNow+=6000; gps_rx_guard::onReceive();
+ microsNow=1050000; gps_rx_guard::tick(false);
+ assert(!skipCallback() && gps_rx_guard::waitMs()==1000);
+ microsNow=2000000; gps_rx_guard::onReceive();
+ microsNow+=6000; gps_rx_guard::onReceive();
+ microsNow=2050000; gps_rx_guard::tick(false);
+ assert(!skipCallback() && gps_rx_guard::waitMs()==910);
+ microsNow=2959999; assert(!skipCallback() && gps_rx_guard::waitMs()==1);
+ microsNow=2960000; assert(skipCallback() && gps_rx_guard::waitMs()==100);
+ microsNow=3000000; gps_rx_guard::onReceive(); assert(skipCallback());
+ microsNow+=QUIET_US; gps_rx_guard::tick(false); assert(!skipCallback());
+ // Missing data expires, and a shifted cadence no longer schedules a wake.
+ microsNow=4059999; assert(skipCallback() && gps_rx_guard::waitMs()==1);
+ microsNow=4060000; assert(!skipCallback() && gps_rx_guard::waitMs()==1000);
+ microsNow=4250000; gps_rx_guard::onReceive();
+ microsNow+=QUIET_US; gps_rx_guard::tick(false);
+ assert(!skipCallback() && gps_rx_guard::waitMs()==1000);
+ // Timestamp the FIFO event even if parsing runs 30ms later.
+ microsNow=5250000; gps_rx_guard::onReceive();
+ microsNow+=30000; gps_rx_guard::tick(true);
+ microsNow+=QUIET_US; gps_rx_guard::tick(false);
+ assert(expected==6250000 && lead==40000);
+ microsNow=6180000; gps_rx_guard::onReceive(); // 70ms early
+ assert(lead==90000 && expected==7180000 && misses==1);
+ microsNow=7250000; assert(skipCallback()); gps_rx_guard::onReceive();
+ assert(lead==90000 && expected==8250000 && misses==1);
+ microsNow=9250000; gps_rx_guard::onReceive(); // one missing epoch
+ assert(expected==10250000 && misses==2);
+ for(int i=0;i<10;i++) gps_rx_guard::widenLead();
+ assert(lead==120000);
+ for(int i=0;i<60;i++) { microsNow+=1000000; gps_rx_guard::onReceive(); }
+ assert(lead==115000);
+ for(int i=0;i<1000;i++) { microsNow+=1000000; gps_rx_guard::onReceive(); }
+ assert(lead==40000);
+#endif
  gps_rx_guard::report();
 }
 '''
@@ -514,9 +561,13 @@ event_guard_binary=build('gps-event-rx-guard','#define PM_GPS_EVENT_RX 1\n'+rx_g
 for scenario in ['0','1','2','3']:
     subprocess.run([str(event_guard_binary),scenario],check=True)
 print('GPS event RX quiet-deadline/idle-wait/failure checks passed')
+prewake=build('gps-prewake','#define PM_GPS_EVENT_RX 1\n#define OTP_GPS_PREWAKE 1\n'+rx_guard_test)
+subprocess.run([str(prewake)],check=True)
+print('GPS prewake, multi-batch cadence, missing burst and phase change passed')
 
 # Exercise the production callback/task observation state, including unsigned
 # timer wrap and conservative fallback only after measured sleep on this link.
+subprocess.run([str(build('sensor-discovery', (ROOT / 'tools/power_test/test_sensor_discovery.cpp').read_text()))], check=True)
 sensor_source = (ROOT / 'src/ble_sensors.cpp').read_text()
 sensor_watch = sensor_source[sensor_source.index('struct SleepWatch {'):sensor_source.index('// Crank state for cadence-from-power-meter')]
 sensor_test = common + r'''
@@ -524,7 +575,7 @@ sensor_test = common + r'''
 #define PM_BLE_XTAL 1
 using SensorKind=int;
 constexpr int KIND_COUNT=3;
-struct {const char* name="test";} sensors[KIND_COUNT];
+struct {const char* name="test"; bool connected=false;} sensors[KIND_COUNT];
 uint32_t measuredSleep=0;
 namespace power_mgmt {
  void sleepStats(uint32_t& ok,uint32_t& rejected,uint64_t& us){ok=measuredSleep;rejected=0;us=0;}
@@ -547,8 +598,26 @@ int main() {
  nowMs=1000; noteNotification(0); nowMs=2000; noteNotification(0);
  assert(w.notifications==2 && w.lastMs==2000 && w.maxGapMs==1000);
  assert(!w.silentAfterSleep(3000,5));
- sensorSleepFallback(0,"test"); assert(!sensorSleepEnabled && fallbacks==1);
+ sensorSleepFallback(0,"test"); assert(!sensorSleepAllowed() && fallbacks==1);
  sensorSleepFallback(0,"again"); assert(fallbacks==1);
+ sensors[1].connected=true;
+ auto service = [&](uint32_t t, bool parked=false) {
+   for(auto& watch : sleepWatch) watch.lastMs=t;
+   serviceSensorSleep(t,5,parked);
+ };
+ service(100); service(150000);
+ assert(!sensorSleepAllowed()); // missing strap. Other links cannot rearm it.
+ sensors[0].connected=true; service(160000);
+ service(280000,true); service(290000); service(409999);
+ assert(!sensorSleepAllowed());
+ service(410000);
+ assert(sensorSleepMode==SleepTrial && w.sleepAtConnect==5);
+ service(411000); service(711000); assert(sensorSleepMode==SleepTrial);
+ serviceSensorSleep(711001,6,false); assert(sensorSleepMode==SleepArmed);
+ sensorSleepFallback(0,"after cafe"); service(720000); service(840000);
+ assert(sensorSleepMode==SleepTrial);
+ sensorSleepFallback(0,"failed trial"); service(850000); service(990000);
+ assert(sensorSleepMode==SleepOff && !sensorSleepAllowed());
 }
 '''
 subprocess.run([str(build('sensor-sleep-watch',sensor_test))],check=True)

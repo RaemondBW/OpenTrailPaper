@@ -19,6 +19,7 @@ bool prepare();
 // Configure automatic light sleep after peripherals have started.
 // Returns false on a stock framework or any guard/configuration failure.
 bool begin();
+void setGpsRxHold(bool held); // independent of the operator sleep setting
 void requestSleep(bool enabled); // applied by tick(); on/off A/B without reflashing
 void report(); // configuration and IDF driver locks to Serial + buffered SD log
 

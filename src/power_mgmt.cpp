@@ -32,6 +32,9 @@ static esp_pm_lock_handle_t s_lightLock = nullptr;
 static bool s_lightHeld = false;
 static bool s_usbHeld = false;
 static bool s_enabled = false;
+static std::atomic<bool> s_gpsRxHold{false};
+
+void setGpsRxHold(bool held) { s_gpsRxHold.store(held); }
 
 // Bookkeeping for stateStr(): outstanding busy acquires, when the count last
 // left zero, and the reasons tick() most recently held the usb lock for. The
@@ -205,12 +208,8 @@ void tick() {
     // actual connection by up to two seconds — long enough for the link to time
     // out before sleep was ever suppressed.
     bool phoneUp = ble_server::isPhoneConnected();
-    // THE EXPERIMENT (2026-08-17): with the connection interval measured long
-    // (>= 100 ms, governor-relaxed while riding) the controller's sleep-clock
-    // drift budget is 10x what it was at the 30 ms interval that produced the
-    // 2026-08-02 supervision-timeout storm — so let the CPU sleep through a
-    // connected-but-idle link and find out. Three timeouts in a boot flips
-    // relaxedSleepAllowed() off and this degrades to the old always-hold.
+    // Controller clock readiness and the phone timeout policy are
+    // independent prerequisites. The legacy experiment also needs a long link.
     bool phoneSleepReady = ble_server::linkRelaxed();
 #ifdef PM_BLE_XTAL
     phoneSleepReady = board_ble_xtal_clock_ready();
@@ -297,7 +296,7 @@ void tick() {
     }
     s_vbus = vbus;
     bool usb = grace || serial || vbus || usb_storage::hostActive() ||
-               phone || hunting || sensors;
+               phone || hunting || sensors || s_gpsRxHold.load();
     s_grace = grace; s_serial = serial; s_phone = phone; s_hunt = hunting;
     s_sens = sensors;
     static uint32_t lastReportMs = 0, lastOk = 0, lastRejected = 0;
@@ -466,6 +465,7 @@ void stateStr(char* out, size_t n) {
     if (s_vbus) add("vbus");
     if (s_grace) add("grace");
     if (s_serial) add("serial");
+    if (s_gpsRxHold.load()) add("gpsrx");
     if (s_phone) add("phone");
     if (s_hunt) add("hunt");
     if (s_sens) add("sens");

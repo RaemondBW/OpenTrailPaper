@@ -7,6 +7,7 @@
 #include "ant_phy_shockburst.h"
 #include "ble_sensors.h"
 #include "diag.h"
+#include "task_events.h"
 
 namespace {
 
@@ -273,6 +274,7 @@ void markConnected(int k, bool on) {
     Kind& K = kinds[k];
     if (K.published == on) return;
     K.published = on;
+    events::PostOnExit wake{events::sensors()};
     if (on) {
         ble_sensors::feedConnected(k, true);
     } else {
@@ -284,6 +286,9 @@ void markConnected(int k, bool on) {
 void feedPage(const Ev& e) {
     int k = e.kind;
     markConnected(k, true);
+    // Never mix two sample streams or attach a BLE battery to an ANT+ reading.
+    // Keep tracking so ANT+ can take over immediately on a BLE disconnect.
+    if (ble_sensors::kindConnected(k)) return;
 
     // The raw page once a minute per kind, throttled like ble_sensors' hr/pwr
     // lines and for the same reason (the diag ring is small).
@@ -575,7 +580,7 @@ void begin() {
 }
 
 static bool s_hold = false;
-void setHold(bool on) { s_hold = on; }
+void setHold(bool on) { s_hold = on; events::sensors().post(); }
 bool hold() { return s_hold; }
 
 bool wanted() {
@@ -681,6 +686,7 @@ void links(Link* out) {
 }
 
 bool pair(int kind) {
+    events::PostOnExit wake{events::sensors()};
     if (kind < 0 || kind >= KIND_COUNT) return false;
     Kind& K = kinds[kind];
     K.pairing = true;
@@ -694,6 +700,7 @@ bool pair(int kind) {
 }
 
 bool forget(int kind) {
+    events::PostOnExit wake{events::sensors()};
     if (kind < 0 || kind >= KIND_COUNT) return false;
     Kind& K = kinds[kind];
     K.pairing = false;
@@ -757,7 +764,7 @@ static void applyScan(bool before) {
         if (tapRemaining == 0) node.phy.tap_on = false;
     }
 }
-void scanSet(bool on) { bool b = scanActive(); s_scan = on; applyScan(b); }
+void scanSet(bool on) { bool b = scanActive(); s_scan = on; applyScan(b); events::sensors().post(); }
 void scanWhileListOpen(bool on) { bool b = scanActive(); s_listScan = on; applyScan(b); }
 bool scanning() { return scanActive(); }
 
@@ -785,6 +792,7 @@ const char* typeName(uint8_t t) {
 }
 
 bool pairDevice(uint8_t devType, uint16_t devNum, uint8_t trans) {
+    events::PostOnExit wake{events::sensors()};
     int k = kindForType(devType);
     if (k < 0 || !devNum) return false;
     // One device per kind: drop whatever served it before (either type).

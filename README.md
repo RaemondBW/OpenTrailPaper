@@ -175,7 +175,20 @@ remaining), framed **route**, **map-tile**, **log** and **OTA** transfers, and a
   last-known position, and optionally the phone's location as a fallback).
 - **BLE sensors** — heart rate, cycling power (incl. cadence from crank data),
   speed/cadence. Pair from the device's Paired Devices screen or the app's
-  Sensors screen; pairings persist in flash.
+  Sensors screen. Pairings persist in flash.
+- **Sensor batteries** — A small battery icon appears in the upper right of
+  the affected dashboard tile at 20% or below. At 5% or below, it turns
+  solid with a white exclamation mark. The icon follows the sensor supplying
+  power, cadence, heart rate, wheel speed or radar. Pedals that supply both
+  power and cadence can light up both tiles. There is no sensor warning in
+  the top bar. Unavailable levels never trigger a warning.
+  For percentages, open **Paired Devices** or use **Add a field → Sensors**
+  in the dashboard editor (`sensors medium` in the dashboard config).
+  Full width fits all five sensor types. A very short, narrow tile shows the
+  lowest battery and a count of other links. A dash means unavailable.
+  The diagnostic log records the first reading, changes and the last
+  reported level on disconnect. Read-only sensors are checked every 15
+  minutes outside long auto-pauses. Sensors that push changes need no polling.
 - **Varia radar** — pair a BLE radar from Sensors and add a vertical traffic tile
   in either companion's dashboard editor. See [compatibility and setup](docs/varia-radar.md).
 - **Ride recording** — 1 Hz FIT files on the SD card (`/rides/*.fit`),

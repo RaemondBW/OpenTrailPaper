@@ -16,7 +16,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Before
-import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -146,7 +145,7 @@ class SensorsMediaSimTest {
     fun sensorsSheetScansPairsAndForgetsAStrap() {
         val ble = connected()
         assertTrue(ble.has(Feature.FEATURE_SENSORS))
-        val addr = sim.cmd("sensor", "kind" to "hr", "bpm" to 137, "name" to "HRM-Pro").get("addr").asString
+        val addr = sim.cmd("sensor", "kind" to "hr", "bpm" to 137, "name" to "HRM-Pro", "battery" to 0).get("addr").asString
         ble.startSensorScan()
         waitFor("the scan lists the strap", 15_000) { ble.sensors.any { it.addr == addr && it.name == "HRM-Pro" } }
         val seen = ble.sensors.first { it.addr == addr }
@@ -165,6 +164,10 @@ class SensorsMediaSimTest {
         // once a second, as a real strap does): on a loaded host the list can
         // say connected while the device has no heart rate yet (-1).
         waitFor("the device's heart rate the strap's", 5_000) { sensorState().get("hr_bpm").asInt == 137 }
+        waitFor("the dashboard distinguishes empty from disconnected", 5_000) {
+            ble.liveFrame.value?.ride?.sensorBatteries?.map { it.toInt() and 255 } ==
+                listOf(0, 254, 254, 254, 254)
+        }
 
         ble.forgetSensor(addr)
         waitFor("the strap dropped", 10_000) {
@@ -172,18 +175,13 @@ class SensorsMediaSimTest {
         }
         runFor(5_000)
         assertFalse("a forgotten strap reconnected", sensorState().get("hr_connected").asBoolean)
-        // The FORGET answer itself is stale (see the ignored test below): a
-        // fresh list, as reopening the sheet asks for, has it gone.
+        assertTrue("stale battery on dashboard", ble.liveFrame.value!!.ride.sensorBatteries.isEmpty)
+        // Reopening the sheet must also show the strap disconnected.
         ble.refreshSensors()
         waitFor("a fresh list without the strap connected", 5_000) { ble.connectedSensor(1) == null }
     }
 
     /** What the rider sees straight after Forget, without reopening the sheet. */
-    @Ignore(
-        "BUG: the device answers FORGET (src/link.cpp onSensors) before the strap's link has " +
-            "dropped, so the list says it is still connected, and no later list comes with the scan " +
-            "stopped: the Sensors sheet keeps showing a forgotten strap as 'Connected'",
-    )
     @Test
     fun forgottenStrapLeavesTheSheetWithoutARefresh() {
         val ble = connected()

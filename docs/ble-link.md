@@ -167,6 +167,16 @@ slot past the end. There is no reply; the next frame's `ViewState` shows where
 the panel is. The app sends it on the rider's paging only, not on opening the
 tab or while editing a layout.
 
+When both peers advertise `FEATURE_SENSOR_BATTERIES`, the existing RIDE
+frame carries `RideState.sensor_batteries` for the Sensors dashboard tile.
+The five bytes follow BLE kind order (HR, power, cadence/CSC, radar, speed).
+Values 0 through 100 are percentages. A disconnected slot is 254 and a
+connected sensor without a reading is 255. An empty field clears all slots.
+The `cadence_from_power` flag identifies pedal cadence so its tile can
+share the power meter's warning. Speed only uses the wheel battery while
+`speed_from_wheel` is true. These use the cached connection snapshot and
+start no scan or subscription.
+
 `RideState.sd_card` reports the card: OK, MISSING (nothing in the slot) or
 UNREADABLE (a card answered but won't mount, almost always exFAT). It is
 UNKNOWN (0) from firmware before it was reported, which the apps must read as
