@@ -11,6 +11,7 @@
 #include <soc/io_mux_reg.h>
 #include "power_mgmt.h"
 #include "gps_rx_guard.h"
+#include "sleep_recovery.h"
 #include "gps_output_profile.h"
 #include "gps_sentence_audit.h"
 
@@ -677,7 +678,11 @@ void task(void*) {
     // counting notification retains events arriving before our blocking wait.
     TaskHandle_t receiverTask = xTaskGetCurrentTaskHandle();
     gpsReceiver.store(receiverTask);
-    SerialGPS.onReceive([receiverTask]() { xTaskNotifyGive(receiverTask); });
+    auto notifyReceiver = [receiverTask]() {
+        gps_rx_guard::onReceive();
+        xTaskNotifyGive(receiverTask);
+    };
+    SerialGPS.onReceive(notifyReceiver);
     diag::log("gps receive: UART task notifications; 1s housekeeping timeout; 10ms quiet guard");
 #endif
     logBanner();
@@ -727,7 +732,7 @@ void task(void*) {
             vTaskDelay(pdMS_TO_TICKS(400));
             begin();
 #ifdef PM_GPS_EVENT_RX
-            SerialGPS.onReceive([receiverTask]() { xTaskNotifyGive(receiverTask); });
+            SerialGPS.onReceive(notifyReceiver);
 #endif
             aidState.count = 0;
             aidState.skipped = 0;
@@ -935,20 +940,6 @@ void task(void*) {
                           (unsigned long)(audit.gsa-previousAudit.gsa),
                           (unsigned long)(audit.gsv-previousAudit.gsv),
                           (unsigned long)(audit.other-previousAudit.other));
-                bool auditLoss = false;
-#ifdef PM_GPS_RX_GUARD
-                // Once one full awake 1 Hz window establishes the stream,
-                // losing whole GGA/RMC epochs also stops the sleep experiment.
-                static bool auditPrimed = false;
-                if (auditPrimed) {
-                    auditLoss = audit.gga-previousAudit.gga < 8 || audit.rmc-previousAudit.rmc < 8 ||
-                                audit.bad-previousAudit.bad >= 3 ||
-                                audit.missingGga-previousAudit.missingGga >= 2 ||
-                                audit.missingRmc-previousAudit.missingRmc >= 2;
-                }
-                if (audit.gga-previousAudit.gga >= 10 && audit.rmc-previousAudit.rmc >= 10) auditPrimed = true;
-#endif
-                previousAudit = audit;
                 GpsDebug d;
                 getDebug(d);
                 static uint32_t prevChars = 0, prevGood = 0, prevBad = 0, prevSleep = 0;
@@ -959,25 +950,48 @@ void task(void*) {
                           (unsigned long)(d.passedCksum - prevGood),
                           (unsigned long)(d.failedCksum - prevBad),
                           (unsigned long)(sleepCalls - prevSleep));
+                const uint32_t fifo = rxFifoErrors.load(), buffer = rxBufferErrors.load();
+                const uint32_t frame = rxFrameErrors.load(), parity = rxParityErrors.load();
                 diag::log("gps UART state: clock=%08lx rxmux=%08lx txmux=%08lx errors fifo=%lu buffer=%lu frame=%lu parity=%lu",
                           (unsigned long)UART2.clk_conf.val,
                           (unsigned long)REG_READ(GPIO_PIN_MUX_REG[BOARD_GPS_RXD]),
                           (unsigned long)REG_READ(GPIO_PIN_MUX_REG[BOARD_GPS_TXD]),
-                          (unsigned long)rxFifoErrors.load(), (unsigned long)rxBufferErrors.load(),
-                          (unsigned long)rxFrameErrors.load(), (unsigned long)rxParityErrors.load());
+                          (unsigned long)fifo, (unsigned long)buffer, (unsigned long)frame, (unsigned long)parity);
+                const uint32_t good = d.passedCksum - prevGood, bad = d.failedCksum - prevBad;
+                const bool slept = sleepCalls != prevSleep;
+#ifdef PM_GPS_RX_GUARD
+                static uint32_t previousErrors = 0;
+                const uint32_t errors = fifo + buffer + frame + parity;
+                static GpsSleepRecovery recovery;
+                const bool wasHeld = recovery.held();
+                recovery.observe(audit, previousAudit, windowMs, slept, good, bad, errors != previousErrors);
+                // A single lost sentence can precede a cluster. Increase the
+                // margin before the threshold for suspending sleep is reached.
+                if (slept && !wasHeld && (recovery.held() || bad || errors != previousErrors ||
+                    audit.bad != previousAudit.bad || audit.truncated != previousAudit.truncated ||
+                    audit.missingGga != previousAudit.missingGga || audit.missingRmc != previousAudit.missingRmc))
+                    gps_rx_guard::widenLead();
+                if (wasHeld != recovery.held()) {
+                    power_mgmt::setGpsRxHold(recovery.held());
+                    if (recovery.held()) {
+                        diag::log("gps: RX loss after sleep, holding until %u clean windows", recovery.required());
+                        diag::checkpoint("GPS RX corruption after light sleep");
+                    } else {
+                        diag::log("gps: RX stable, releasing gpsrx hold for sleep retry");
+                    }
+                }
+                previousErrors = errors;
+#else
+                // Unguarded diagnostics can run at 120s intervals. Retain
+                // the conservative one-way fallback on these profiles.
                 static bool rxSleepFallback = false;
-                uint32_t badDelta = d.failedCksum - prevBad;
-                uint32_t goodDelta = d.passedCksum - prevGood;
-                // Observed sleep regression: >70 corrupt sentences per 15s.
-                // Stop the experiment for this boot if it recurs, retain the
-                // evidence, and allow GPS RX to recover in the awake state.
-                if (!rxSleepFallback && sleepCalls != prevSleep && (auditLoss || (badDelta >= 20 && badDelta > goodDelta))) {
+                if (!rxSleepFallback && slept && bad >= 20 && bad > good) {
                     rxSleepFallback = true;
                     power_mgmt::requestSleep(false);
-                    diag::log("gps: RX corruption or missing epochs after sleep; requesting pm off for this boot (good=%lu bad=%lu)",
-                              (unsigned long)goodDelta, (unsigned long)badDelta);
                     diag::checkpoint("GPS RX corruption after light sleep");
                 }
+#endif
+                previousAudit = audit;
                 prevChars = d.chars; prevGood = d.passedCksum;
                 prevBad = d.failedCksum; prevSleep = sleepCalls;
                 diag::log("gps %s: chars=%lu ck=%lu/%lu sats=%d/%d snr=%d hdop=%.1f",
