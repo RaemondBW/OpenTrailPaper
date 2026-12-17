@@ -1,3 +1,4 @@
+#include "task_events.h"
 #include "usb_storage.h"
 
 #include <Arduino.h>
@@ -40,7 +41,10 @@ constexpr uint32_t IDLE_RECLAIM_MS = 5 * 60 * 1000;
 // which is the one path that used to clear this.
 inline void noteHostTraffic() {
     if (!g_driveEnabled) return;
-    g_hostActive = true;
+    if (!g_hostActive) {
+        g_hostActive = true;
+        events::link().post();
+    }
     g_lastActivityMs = millis();
 }
 
@@ -183,6 +187,8 @@ void poll() {
     g_reclaimPending = false;
     bool ok = ride_recorder::remount("usb host released");
     g_hostActive = false;
+    events::link().post();
+    events::server().post();
     g_loggedActive = false;
     diag::log("usb storage: host released, SD %s", ok ? "reclaimed" : "REMOUNT FAILED");
     // Anything that queued while the host owned the card goes out now rather

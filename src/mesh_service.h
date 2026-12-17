@@ -125,9 +125,8 @@ void setNames(const char* longName, const char* shortName);
 // setEnabled / setChannel / setPreset below only REQUEST the change: each one
 // restarts or retunes the radio, and lora_radio has no locking — one task owns
 // it, and a transmission spans several calls. Callers are the BLE server task and
-// the serial console, so the work is staged and applied by the mesh task within a
-// tick (~250 ms). The getters keep reporting the old value until then, which is
-// why the phone is sent a fresh state snapshot afterwards rather than assuming.
+// the serial console. Staging a request wakes the mesh task. Getters report the
+// old value until it applies the request and sends a fresh snapshot.
 
 // Moves to another channel. The name feeds both the channel hash AND the
 // frequency slot, so this retunes the radio and clears the messages and

@@ -1,3 +1,4 @@
+#include "task_events.h"
 #include "ble_server.h"
 
 #include <Arduino.h>
@@ -63,7 +64,11 @@ NimBLECharacteristic* otaChr = nullptr;
 // do not; GPS acquisition must never pin an otherwise quiet link at 30 ms.
 std::atomic<uint32_t> lastBulkMs{0};
 std::atomic<bool> intervalReportPending{false};
-inline void noteBulk() { lastBulkMs = millis(); }
+inline void noteBulk() {
+    // Expedite the first chunk after an idle interval, not every packet.
+    const uint32_t now = millis();
+    if (now - lastBulkMs.exchange(now) >= 1000) events::server().post();
+}
 void servicePhoneInterval(); // BLE task only, including long outgoing streams
 
 // Return code means locally queued, not accepted by the phone. Read back the
@@ -140,6 +145,7 @@ class SettingsCb : public NimBLECharacteristicCallbacks {
         writeSettingsValue(c);
     }
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         std::string v = c->getValue();
         // [0xFE 0x55]: the paired phone unpairs itself (the app's "Unpair"
         // button) — same as Paired Devices > Phone > UNPAIR on the panel.
@@ -217,6 +223,7 @@ class DashCb : public NimBLECharacteristicCallbacks {
         writeDashValue(c);
     }
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         std::string v = c->getValue();
         if (v.empty()) return;
         const uint8_t op = (uint8_t)v[0];
@@ -288,6 +295,7 @@ size_t putTrackField(uint8_t* dst, const char* src, size_t cap) {
 
 class MediaCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         std::string v = c->getValue();
         if (v.empty()) return;
         const uint8_t* p = (const uint8_t*)v.data();
@@ -404,6 +412,7 @@ volatile int segAck = 0;
 
 class RouteCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         noteBulk();   // route upload chunks — keep the link fast while they flow
         std::string v = c->getValue();
         if (v.empty()) return;
@@ -529,6 +538,7 @@ volatile bool workoutStatusDirty = false;
 
 class WorkoutCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         std::string v = c->getValue();
         if (v.empty()) return;
         uint8_t op = v[0];
@@ -600,6 +610,7 @@ char sensorReqAddr[20];
 
 class SensorsCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         std::string v = c->getValue();
         if (v.empty()) return;
         uint8_t op = v[0];
@@ -671,11 +682,12 @@ volatile RideReq rideReq = REQ_NONE;
 char rideReqName[48];
 
 // Windowed-transfer ack from the phone: [0x04][u16 nextExpectedSeq].
-volatile bool rideAckPending = false;
+std::atomic<bool> rideAckPending{false};
 volatile uint16_t rideAckSeq = 0;
 
 class RidesCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         noteBulk();   // download requests AND per-window acks land here
         std::string v = c->getValue();
         if (v.empty()) return;
@@ -688,6 +700,7 @@ class RidesCb : public NimBLECharacteristicCallbacks {
         } else if (v[0] == 0x04 && v.size() >= 3) {   // window ack
             rideAckSeq = (uint8_t)v[1] | ((uint8_t)v[2] << 8);
             rideAckPending = true;
+            events::ack().post();
         } else if ((v[0] == 0x02 || v[0] == 0x03 || v[0] == 0x07) && v.size() > 1) {
             size_t n = v.size() - 1;
             if (n > sizeof(rideReqName) - 1) n = sizeof(rideReqName) - 1;
@@ -1030,8 +1043,11 @@ void streamFileWindowed(const char* path, const char* label) {
         uint8_t we = 0x14;                 // window-end / please-ack
         sendChunk(ridesChr, &we, 1);
         uint32_t t0 = millis();
-        while (!rideAckPending && phoneConnected && millis() - t0 < 5000)
-            vTaskDelay(pdMS_TO_TICKS(5));
+        while (!rideAckPending && phoneConnected) {
+            const uint32_t elapsed = millis() - t0;
+            if (elapsed >= 5000) break;
+            events::ack().wait(pdMS_TO_TICKS(5000 - elapsed));
+        }
         if (!rideAckPending) {
             diag::log("download %s: ACK TIMEOUT at seq %u", label, seq);
             f.close();
@@ -1348,6 +1364,8 @@ void serviceGattChanged() {
 
 class ServerCb : public NimBLEServerCallbacks {
     uint32_t onPassKeyDisplay() override {
+        events::PostOnExit wakeUi{events::ui()};
+        events::PostOnExit notify{events::server()};
         // Fresh code per pairing; the panel shows it, the phone asks for it.
         uint32_t code = esp_random() % 1000000;
         // Fixed pairing: paired, nothing gets this far any more — a stranger
@@ -1364,6 +1382,7 @@ class ServerCb : public NimBLEServerCallbacks {
         return code;
     }
     void onConnect(NimBLEServer* srv, NimBLEConnInfo& info) override {
+        events::PostOnExit notify{events::server()};
         // The device has ONE phone slot (linkHandle and the state around it),
         // but the host allows several links and advertising can be back on
         // while a phone is connected. A second central must never overwrite
@@ -1470,6 +1489,8 @@ class ServerCb : public NimBLEServerCallbacks {
         }
     }
     void onAuthenticationComplete(NimBLEConnInfo& info) override {
+        events::PostOnExit wakeUi{events::ui()};
+        events::PostOnExit notify{events::server()};
         diag::log("ble: link %s (bonded=%d authenticated=%d key=%u)",
                   info.isEncrypted() ? "encrypted" : "NOT encrypted",
                   info.isBonded(), info.isAuthenticated(), info.getSecKeySize());
@@ -1538,15 +1559,19 @@ class ServerCb : public NimBLEServerCallbacks {
         }
     }
     void onConnParamsUpdate(NimBLEConnInfo& info) override {
+        events::PostOnExit notify{events::server()};
         diag::log("ble interval negotiated: handle=%u interval=%.1fms latency=%u timeout=%ums",
                   info.getConnHandle(), info.getConnInterval() * 1.25f,
                   info.getConnLatency(), info.getConnTimeout() * 10);
     }
     void onMTUChange(uint16_t mtu, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         diag::log("MTU negotiated: %u", mtu);
         negotiatedMTU = mtu;
     }
     void onDisconnect(NimBLEServer*, NimBLEConnInfo& info, int reason) override {
+        events::PostOnExit wakeUi{events::ui()};
+        events::PostOnExit notify{events::server()};
         // Not the phone slot's link (a refused extra, or the stale link a
         // reconnecting phone replaced): nothing of the phone's to reset, and
         // no advertising while the phone is connected.
@@ -1583,6 +1608,7 @@ class ServerCb : public NimBLEServerCallbacks {
         const bool refused = linkRefused;
         linkIntervalLong = false;
         phoneConnected = false;
+        events::ack().post();
         linkUp = false;
         linkAdmitted = false;
         linkPeerKnown = false;
@@ -1671,6 +1697,7 @@ void otaAbortIfDownloading() {
 class OtaCb : public NimBLECharacteristicCallbacks {
     uint32_t lastProgress = 0;
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         noteBulk();   // a 2 MB firmware push at 300 ms/packet would take hours
         std::string v = c->getValue();
         if (v.empty()) return;
@@ -1816,6 +1843,7 @@ void mapAbortReceive() {
 class MapCb : public NimBLECharacteristicCallbacks {
     bool receiving = false;
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         noteBulk();   // map tile upload chunks
         std::string v = c->getValue();
         if (v.empty()) return;
@@ -1916,6 +1944,7 @@ void agnssNotify(const uint8_t* d, size_t n) {
 }
 class AgnssCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         std::string v = c->getValue();
         if (v.empty()) return;
         const uint8_t* p = (const uint8_t*)v.data();
@@ -2245,6 +2274,7 @@ void sendMeshStats() {
 
 class MeshCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+        events::PostOnExit notify{events::server()};
         std::string v = c->getValue();
         if (v.empty()) return;
         const uint8_t* p = (const uint8_t*)v.data();
@@ -2668,7 +2698,7 @@ void begin() {
 bool phonePaired() { return phoneBonds.load() > 0 && !unpairPending; }
 int pairedPhoneCount() { return unpairPending ? 0 : phoneBonds.load(); }
 const char* pairedPhoneName() { return phonePaired() ? phoneNameCache : ""; }
-void requestUnpair() { unpairPending = true; }
+void requestUnpair() { unpairPending = true; events::server().post(); }
 
 void notePhoneName(const char* utf8) {
     if (!utf8 || !linkAdmitted) return;
@@ -2680,10 +2710,10 @@ void notePhoneName(const char* utf8) {
     diag::log("ble: paired phone is \"%s\"", folded);
 }
 
-void pushSettingsToPhone() { settingsDirty = true; }
-void pushMapLayersToPhone() { mapLayersPushDue = true; }
-void reportInterval() { intervalReportPending = true; }
-void requestFastInterval() { noteBulk(); intervalReportPending = true; }
+void pushSettingsToPhone() { settingsDirty = true; events::server().post(); }
+void pushMapLayersToPhone() { mapLayersPushDue = true; events::server().post(); }
+void reportInterval() { intervalReportPending = true; events::server().post(); }
+void requestFastInterval() { noteBulk(); intervalReportPending = true; events::server().post(); }
 
 bool isPhoneConnected() { return phoneConnected; }
 bool linkPending() { return linkUp && !linkAdmitted && !linkRefused; }
@@ -2696,7 +2726,7 @@ void setRelaxedSleepExperiment(bool on) {
     diag::log("ble: light-sleep-with-phone experiment %s", on ? "ARMED" : "off");
 }
 
-void mediaCommand(unsigned char cmd) { mediaCmdPending = cmd; }
+void mediaCommand(unsigned char cmd) { mediaCmdPending = cmd; events::server().post(); }
 
 std::atomic<int> showPageReq{-1};
 int takeShowPage() { return showPageReq.exchange(-1); }
@@ -2726,7 +2756,10 @@ void publishLiveView(const LiveView& v) {
         changed |= ble_shared::LIVE_CHANGED_STOPWATCH;
     liveView = v;
     portEXIT_CRITICAL(&liveViewMux);
-    if (changed) liveViewChanges.fetch_or(changed);
+    if (changed) {
+        liveViewChanges.fetch_or(changed);
+        events::link().post();
+    }
 }
 
 unsigned int pairingCode() {
@@ -3041,7 +3074,19 @@ void task(void*) {
 
         serviceGattChanged();
 
-        vTaskDelay(pdMS_TO_TICKS(100));
+        // Callbacks and local requests wake us directly. Keep the short
+        // handshake tick and the existing one-second status / advertising tick.
+        uint32_t waitMs = linkPending() ? 100 : 1000;
+        if (statusChr) events::limitWait(waitMs, millis() - lastStatus, 1000);
+        if (gattChangedDue && phoneConnected) {
+            const int32_t left = (int32_t)(gattChangedDueMs - millis());
+            if (left <= 0) waitMs = 0;
+            else if ((uint32_t)left < waitMs) waitMs = left;
+        }
+        if (mediaTrackFeed && mediaChr && phoneConnected && !viaLink &&
+            media::amsTrackVersion() && media::amsTrackVersion() != trackSentVer)
+            events::limitWait(waitMs, millis() - media::amsTrackChangedMs(), 300);
+        events::server().wait(pdMS_TO_TICKS(waitMs));
         if (!statusChr || millis() - lastStatus < 1000) continue;
         lastStatus = millis();
 
@@ -3173,6 +3218,7 @@ void applyPhoneLocation(const PhoneFix& f) {
     });
     if (sharedLocMutex) xSemaphoreGive(sharedLocMutex);
     if (haveTime) applyPhoneTime((time_t)f.utc);
+    events::sensors().post();
 }
 
 // The clock (status bar, CLOCK field) otherwise waits for GPS time, which a
@@ -3387,7 +3433,7 @@ void readLiveView(ble_server::LiveView& out) {
 
 uint8_t takeLiveViewChanges() { return ble_server::liveViewChanges.exchange(0); }
 
-void queueStopwatch(uint8_t op) { ble_server::liveSwPush(op); }
-void queueShowPage(uint32_t page) { ble_server::showPageReq.store(page > 255 ? 255 : (int)page); }
+void queueStopwatch(uint8_t op) { ble_server::liveSwPush(op); events::ui().post(); }
+void queueShowPage(uint32_t page) { ble_server::showPageReq.store(page > 255 ? 255 : (int)page); events::ui().post(); }
 
 }  // namespace ble_shared

@@ -1,3 +1,4 @@
+#include "task_events.h"
 #include "workout_service.h"
 
 #include <Arduino.h>
@@ -66,7 +67,12 @@ char g_loading[48] = "";                // shown on the picker until it lands
 char g_loadError[64] = "";
 volatile uint32_t g_version = 0;
 
-void bump() { g_version = g_version + 1; }
+void bump() {
+    g_version = g_version + 1;
+    events::link().post();
+    events::server().post();
+    events::ui().post();
+}
 
 struct ListLock {
     ListLock() { if (g_listMx) xSemaphoreTake(g_listMx, portMAX_DELAY); }

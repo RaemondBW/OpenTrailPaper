@@ -1,3 +1,4 @@
+#include "task_events.h"
 #include "mesh_service.h"
 
 #include <Arduino.h>
@@ -140,6 +141,7 @@ uint32_t txStartMs = 0;
 uint32_t txAirMs = 0;
 uint32_t txTimeoutMs = 0;
 uint32_t lastTxEndMs = 0;
+uint32_t backoffStart = 0, backoffMs = 0;
 
 // Wakes the task from its idle block: the radio ISR gives this, and so does
 // queueText() so a message the rider just sent from the phone goes out now
@@ -430,6 +432,7 @@ mesh_service::Message* pushMessage() {
     msgHead = (msgHead + 1) % MESH_MSG_HISTORY;
     if (msgCount < MESH_MSG_HISTORY) msgCount++;
     changed = true;
+    events::server().post();
     return m;
 }
 
@@ -867,6 +870,7 @@ void handleFrame(const uint8_t* frame, size_t len, float rssi, float snr) {
             if (u.shortName[0])
                 snprintf(n->shortName, sizeof(n->shortName), "%s", u.shortName);
             changed = true;
+            events::server().post();
         }
         // A node asking who is out there gets an answer — how our name and key
         // reach a node that just booted, or a phone pressing "Request User
@@ -910,6 +914,7 @@ void handleFrame(const uint8_t* frame, size_t len, float rssi, float snr) {
                     m->status = err == 0 ? mesh_service::TX_ACKED
                                          : mesh_service::TX_FAILED;
                     changed = true;
+                    events::server().post();
                     if (err == 0) st.acksRx++;
                     break;
                 }
@@ -932,6 +937,7 @@ void handleFrame(const uint8_t* frame, size_t len, float rssi, float snr) {
             n->positionMs = millis();
             n->positionChannel = (uint8_t)ch;
             changed = true;
+            events::server().post();
         }
         break;
     }
@@ -986,6 +992,7 @@ void popOutbox(uint8_t status) {
                 msgs[i].status == mesh_service::TX_PENDING) {
                 msgs[i].status = status;
                 changed = true;
+                events::server().post();
                 break;
             }
         }
@@ -1025,6 +1032,7 @@ void serviceOutbox() {
                     msgs[i].status == mesh_service::TX_SENT) {
                     msgs[i].status = mesh_service::TX_FAILED;
                     changed = true;
+                    events::server().post();
                     break;
                 }
             }
@@ -1039,6 +1047,8 @@ void serviceOutbox() {
     give();
     if (!have) return;
     if (millis() - lastTxEndMs < MIN_TX_GAP_MS) return;
+    if (millis() - backoffStart < backoffMs) return;
+    backoffMs = 0;
 
     // Listen before transmitting. A LongFast packet occupies the channel for a
     // second or more, so talking over one wastes both.
@@ -1055,7 +1065,8 @@ void serviceOutbox() {
         if (!sendAnyway) {
             // Randomised backoff: a fixed one would have two nodes that collided
             // collide again on the retry.
-            vTaskDelay(pdMS_TO_TICKS(120 + (esp_random() % 400)));
+            backoffStart = millis();
+            backoffMs = 120 + esp_random() % 400;
             return;
         }
         diag::log("mesh: channel still busy after 8 tries — sending anyway");
@@ -1088,7 +1099,7 @@ namespace mesh_service {
 
 // The DIO1 interrupt: a frame just finished going out or coming in. Wake the
 // task so it re-arms the receiver (or reads the frame) now rather than at the
-// next 250 ms poll.
+// next housekeeping deadline.
 void IRAM_ATTR wakeFromIsr() {
     BaseType_t woken = pdFALSE;
     if (wake) xSemaphoreGiveFromISR(wake, &woken);
@@ -1217,27 +1228,42 @@ void task(void*) {
     uint8_t frame[mesh::MAX_RADIO_LEN];
     ensureKeys();
     for (;;) {
-        // Blocks until the radio interrupt (or a queued message) wakes us, with a
-        // 250 ms backstop for the outbox's own timers. Nothing here spins.
-        //
-        // While our own frame is on the air the wait ends with it anyway: the
-        // radio is deaf from the end of a transmission until listen() re-arms
-        // it, and the addressee's ack starts almost at once — a 250 ms gap
-        // there lost every ack that landed in it. The interrupt (wakeFromIsr)
-        // is what ends the wait; this is the backstop should it not fire.
-        uint32_t waitMs = 250;
-        if (lora_radio::transmitting()) {
-            const int32_t left = (int32_t)(txStartMs + txAirMs - millis());
-            waitMs = left <= 0 ? 2 : (left < 250 ? (uint32_t)left : 250);
+        // Config and TX requests share the IRQ semaphore. Disabled means no
+        // deadlines. While listening, keep a missed-IRQ / position backstop.
+        TickType_t ticks = portMAX_DELAY;
+        if (radioUp && meshEnabled) {
+            const uint32_t now = millis();
+            uint32_t ms = 1000;
+            if (lora_radio::transmitting()) {
+                // Re-arm RX immediately after TX so we can hear the ACK.
+                const int32_t left = (int32_t)(txStartMs + txAirMs - now);
+                ms = left <= 0 ? 2 : (left < 250 ? (uint32_t)left : 250);
+            } else {
+                auto due = [&](uint32_t deadline) {
+                    const int32_t left = (int32_t)(deadline - now);
+                    if (left <= 0) ms = 0;
+                    else if ((uint32_t)left < ms) ms = left;
+                };
+                due(nextNodeInfoMs);
+                if (awaitingAck) due(ackDeadlineMs);
+                take();
+                const bool queued = outboxCount > 0;
+                give();
+                if (queued) {
+                    if (now - lastTxEndMs < MIN_TX_GAP_MS) due(lastTxEndMs + MIN_TX_GAP_MS);
+                    else if (now - backoffStart < backoffMs) due(backoffStart + backoffMs);
+                    else ms = 1; // yield even if startSend fails repeatedly
+                }
+            }
+            ticks = pdMS_TO_TICKS(ms);
+            if (ms && !ticks) ticks = 1;
         }
-        if (wake) xSemaphoreTake(wake, pdMS_TO_TICKS(waitMs));
+        if (wake) xSemaphoreTake(wake, ticks);
+        else vTaskDelay(pdMS_TO_TICKS(100));
 
         applyPendingConfig();
 
-        if (!radioUp || !meshEnabled) {
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
-        }
+        if (!radioUp || !meshEnabled) continue;
 
         if (!lora_radio::transmitting() && lora_radio::irqFired()) {
             float rssi = 0, snr = 0;
@@ -1253,7 +1279,7 @@ void task(void*) {
         servicePositionShare();
 
         // Announce ourselves so neighbours can put a name to our messages.
-        if (millis() >= nextNodeInfoMs) {
+        if ((int32_t)(millis() - nextNodeInfoMs) >= 0) {
             nextNodeInfoMs = millis() + NODEINFO_EVERY_MS;
             take();
             queueNodeInfo(BROADCAST_ADDR, 0, nodeInfoAskReplies);
@@ -1351,6 +1377,8 @@ void setSharesLocation(uint8_t index, bool on) {
     // and seeing nothing happen for ten minutes reads as broken.
     if (on) posEverSent = false;
     changed = true;
+    if (wake) xSemaphoreGive(wake);
+    events::server().post();
     diag::log("mesh: position sharing %s on channel %u", on ? "ON" : "off", index);
 }
 
@@ -1398,6 +1426,7 @@ void applyPrivateChannel(uint8_t index, const char* name, const uint8_t* psk,
                   c.name, c.hash, (unsigned)c.pskLen);
     }
     changed = true;
+    events::server().post();
     give();
     savePrivateChannels();
 }
@@ -1505,6 +1534,7 @@ void applyPreset(uint8_t index) {
         memset(seen, 0, sizeof(seen));
     }
     changed = true;
+    events::server().post();
     give();
     diag::log("mesh: modem %s (SF%u BW%.0f CR4/%u) -> channel '%s' hash 0x%02x "
               "%.4f MHz", p.name, p.sf, p.bwKhz, p.cr, effectiveChan(), chanHash,
@@ -1527,6 +1557,7 @@ void forgetMesh() {
     nodeUsed = 0;
     memset(seen, 0, sizeof(seen));
     changed = true;
+    events::server().post();
     give();
 }
 
@@ -1614,6 +1645,7 @@ void applyChannelChange(const char* name, uint8_t pskIndex) {
     outboxCount = 0; awaitingAck = false;
     memset(seen, 0, sizeof(seen));
     changed = true;
+    events::server().post();
     give();
 
     diag::log("mesh: channel '%s'%s key %u -> %.4f MHz hash 0x%02x",

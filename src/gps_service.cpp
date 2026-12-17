@@ -1,3 +1,4 @@
+#include <atomic>
 #include "gps_service.h"
 
 #include <Arduino.h>
@@ -535,6 +536,17 @@ static bool aidingIsNews(const PendingSeed& s) {
     return sqrt(dLat * dLat + dLon * dLon) * 111320.0 > aidState.posAccM;
 }
 
+// The UART event task and control commands share the receiver's
+// dedicated notification. Early boot requests are read on its first pass.
+#ifdef PM_GPS_EVENT_RX
+static std::atomic<TaskHandle_t> gpsReceiver{nullptr};
+static void wakeReceiver() {
+    if (TaskHandle_t task = gpsReceiver.load()) xTaskNotifyGive(task);
+}
+#else
+static void wakeReceiver() {}
+#endif
+
 void seedPosition(double lat, double lon, time_t utc, bool haveTime,
                   float posAccM) {
     g_seed.lat = lat;
@@ -543,9 +555,10 @@ void seedPosition(double lat, double lon, time_t utc, bool haveTime,
     g_seed.haveTime = haveTime;
     g_seed.posAccM = posAccM;
     g_seed.pending = true;   // publish last so the task sees a complete record
+    wakeReceiver();
 }
 
-void forceColdStart(bool withAiding) { g_coldReq = withAiding ? 1 : 2; }
+void forceColdStart(bool withAiding) { g_coldReq = withAiding ? 1 : 2; wakeReceiver(); }
 
 int moduleKindCode() { return (int)moduleKind; }   // 0 none, 1 CASIC, 2 u-blox
 
@@ -555,8 +568,8 @@ volatile bool g_verReq = false;
 volatile int  g_powerCycleMs = 0;
 
 void setRawEcho(bool on) { g_rawEcho = on; }
-void queryVersion() { g_verReq = true; }
-void powerCycleTest(int offMs) { g_powerCycleMs = offMs > 0 ? offMs : 1; }
+void queryVersion() { g_verReq = true; wakeReceiver(); }
+void powerCycleTest(int offMs) { g_powerCycleMs = offMs > 0 ? offMs : 1; wakeReceiver(); }
 
 char g_cmdBuf[64];
 volatile bool g_cmdReq = false;
@@ -564,6 +577,7 @@ void sendNmeaCommand(const char* body) {
     strncpy(g_cmdBuf, body, sizeof(g_cmdBuf) - 1);
     g_cmdBuf[sizeof(g_cmdBuf) - 1] = 0;
     g_cmdReq = true;
+    wakeReceiver();
 }
 
 // Re-seed the receiver exactly like boot does: last-known position, plus time
@@ -593,6 +607,7 @@ void agnssInject(const uint8_t* data, size_t len) {
 
 void agnssEnd() {
     agnssReady = true;        // GPS task sends it, ACK-gated, then re-seeds time
+    wakeReceiver();
     diag::log("agnss: %u bytes buffered, sending", (unsigned)agnssLen);
 }
 
@@ -661,6 +676,7 @@ void task(void*) {
     // HardwareSerial invokes this on its event task, never in the ISR. A
     // counting notification retains events arriving before our blocking wait.
     TaskHandle_t receiverTask = xTaskGetCurrentTaskHandle();
+    gpsReceiver.store(receiverTask);
     SerialGPS.onReceive([receiverTask]() { xTaskNotifyGive(receiverTask); });
     diag::log("gps receive: UART task notifications; 1s housekeeping timeout; 10ms quiet guard");
 #endif

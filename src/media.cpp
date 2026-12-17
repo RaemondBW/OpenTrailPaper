@@ -1,3 +1,4 @@
+#include "task_events.h"
 #include "media.h"
 
 #include <Arduino.h>
@@ -15,7 +16,12 @@ volatile uint32_t g_version = 0;
 uint32_t g_amsMs = 0;
 constexpr uint32_t AMS_LIVE_MS = 20000;
 
-void bump() { g_version = g_version + 1; }
+void bump() {
+    g_version = g_version + 1;
+    events::link().post();
+    events::server().post();
+    events::ui().post();
+}
 
 // Incoming art staging: 8-bit grayscale, or tone indices the phone already
 // dithered (base-5, three pixels per byte — see beginToneArt).
