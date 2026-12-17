@@ -1,3 +1,4 @@
+#include "task_events.h"
 #include "ble_sensors.h"
 
 #include <Arduino.h>
@@ -452,6 +453,7 @@ class ScanCallbacks : public NimBLEScanCallbacks {
                      advName.empty() ? "(unnamed)" : advName.c_str());
             diag::log("found paired %s: %s [%s]", sensor.name, sensor.advName,
                       addr.c_str());
+            events::sensors().post();
         }
     }
 } scanCallbacks;
@@ -504,7 +506,7 @@ public:
             sensorSleepFallback(kind_, "supervision timeout");
         sensors[kind_].connected = false;
         sensors[kind_].found = false;  // rediscover on next scan
-        markDisconnected(kind_);
+        markDisconnected(kind_); events::sensors().post();
     }
 
 private:
@@ -540,7 +542,7 @@ void moveCscPairing(SensorKind from, SensorKind to) {
     // Keep the hunt alive long enough to reconnect it in its new slot.
     lastLinkMs = millis();
     everLinked = true;
-    lastActivityMs = millis();
+    lastActivityMs = millis(); events::sensors().post();
 }
 
 bool connectSensor(SensorKind kind) {
@@ -695,9 +697,11 @@ void task(void*) {
         // active-scanning for the entire ride (recording holds wantScan true) —
         // burning power hunting for a power meter / cadence sensor that doesn't
         // exist. Only paired kinds gate scanning; once they're up, scanning stops.
+        bool anyPaired = false;
         bool allConnected = true;
         for (int k = 0; k < KIND_COUNT; ++k) {
             bool paired = settings::sensorAddrCount(k) > 0;
+            anyPaired |= paired || sensors[k].connected;
             if (paired && !sensors[k].connected) allConnected = false;
         }
 
@@ -814,6 +818,7 @@ void task(void*) {
         // not re-raise hrConnected, so clearing that here would grey the field
         // until the next full reconnect.
         constexpr uint32_t kStaleMs = 15000;   // ui_dashboard greys out at the same age
+        bool expiring = false;
         g_state.with([&](RideState& s) {
             uint32_t now = millis();
             radarExpire(s.radar, now);
@@ -827,6 +832,8 @@ void task(void*) {
             // to trigger a re-arbitration: this 1 Hz pass is what decays the
             // speed to 0 / hands it back to GPS.
             speed_source::publish(s, now);
+            expiring = speed_source::phoneFresh(s, now) || speed_source::sensorFresh(s, now)
+                    || s.heartRateBpm != 0xFF || s.powerW != 0xFFFF || s.cadenceRpm != 0xFF;
         });
 
         // Keep the 3 s power average current even between notifications so it
@@ -848,20 +855,22 @@ void task(void*) {
             lastSleepReport = now;
             reportSleep();
         }
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        // The expiry sweep and scan pacing still need a clock when in use.
+        const bool active = anyPaired || expiring || wantScan || pendingConnect;
+        events::sensors().wait(pdMS_TO_TICKS(active ? 1000 : 15000));
     }
 }
 
-void setScanAlways(bool on) { scanAlways = on; }
+void setScanAlways(bool on) { scanAlways = on; events::sensors().post(); }
 
 void holdScan(bool on) {
-    scanHeld = on;
+    scanHeld = on; events::sensors().post();
     if (on) {
         NimBLEScan* scan = NimBLEDevice::getScan();
         if (scan->isScanning()) scan->stop();
     }
 }
-void noteActivity() { lastActivityMs = millis(); }
+void noteActivity() { lastActivityMs = millis(); events::sensors().post(); }
 bool radioBusy() { return huntingRadio; }
 bool sleepAllowed() { return sensorSleepEnabled.load(); }
 void setSleepAllowed(bool on) {
@@ -1031,6 +1040,7 @@ int getCandidates(Candidate* out, int maxOut) {
 }
 
 void pairCandidate(const char* addr) {
+    events::PostOnExit notify{events::sensors()};
     xSemaphoreTake(candMutex, portMAX_DELAY);
     uint8_t mask = 0;
     char advName[32] = "";
@@ -1070,6 +1080,7 @@ void pairCandidate(const char* addr) {
 }
 
 void forgetAll() {
+    events::PostOnExit notify{events::sensors()};
     for (int k = 0; k < KIND_COUNT; ++k) {
         settings::clearSensorAddrs(k);
         if (sensors[k].connected) sensors[k].client->disconnect();
@@ -1079,6 +1090,7 @@ void forgetAll() {
 }
 
 void forget(const char* addr) {
+    events::PostOnExit notify{events::sensors()};
     if (!addr || !addr[0]) return;
     for (int k = 0; k < KIND_COUNT; ++k) {
         if (!settings::sensorPaired(k, addr)) continue;

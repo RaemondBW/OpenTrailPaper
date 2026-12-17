@@ -19,7 +19,7 @@ namespace aux_sensors {
 // Returns true if at least one chip answered.
 bool begin();
 
-// 5 Hz reader task. Not created when begin() found nothing.
+// Motion at 5 Hz, pressure and heading at 1 Hz when still. Omitted without sensors.
 void task(void* arg);
 
 bool haveBaro();

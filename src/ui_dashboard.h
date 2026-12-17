@@ -29,7 +29,7 @@ void bootStatus(const char* step, bool ok);
 // Load the map and finish UI bring-up. Needs the SD card, so it runs after it.
 bool begin();
 
-// FreeRTOS task: polls touch, redraws at 1 Hz.
+// FreeRTOS task: wakes on input and remote changes, checks visible values at 1 Hz.
 void task(void* arg);
 
 }

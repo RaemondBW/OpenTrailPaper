@@ -1,3 +1,4 @@
+#include "task_events.h"
 #include "routes.h"
 
 #include <Arduino.h>
@@ -507,6 +508,7 @@ void updateProgress(double lat, double lon) {
     if (nManeuvers > 0 && !activeNav && !navDismissed &&
         offRouteM < 40.0f && movingAlong) {
         activeNav = true;
+        events::sensors().post();
         pendingNav = false;
         curManeuver = 0;
     }
@@ -549,6 +551,7 @@ void startNav() {
     if (nManeuvers > 0) {
         mapManeuversToRoute();
         activeNav = true;
+        events::sensors().post();
         navDismissed = false;
         // From the rider's current position, so turns already behind them are
         // not announced when navigation starts mid-route.

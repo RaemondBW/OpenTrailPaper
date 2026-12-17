@@ -1,3 +1,4 @@
+#include "task_events.h"
 #include "ui_dashboard.h"
 
 #include <Arduino.h>
@@ -256,10 +257,10 @@ volatile bool boardBtnIrq = false;   // BOOT edge or expander INT (GPIO38)
 // interrupt landing mid-transfer would corrupt a driver's completion handshake.
 SemaphoreHandle_t uiWake = nullptr;
 
-// Idle block length. 200 ms is the loop's own touch-poll backstop, so nothing
-// inside it is starved; input latency is unaffected because the ISRs release
-// the semaphore immediately.
-constexpr uint32_t UI_IDLE_TICK_MS = 200;
+// Retain a missed-edge backstop. Input interrupts and remote actions
+// wake the UI immediately, including during the longer quiet interval.
+constexpr uint32_t UI_ACTIVE_TICK_MS = 200;
+constexpr uint32_t UI_IDLE_TICK_MS = 500;
 
 inline void IRAM_ATTR uiWakeFromIsr() {
     if (!uiWake) return;
@@ -2233,7 +2234,7 @@ bool beginPanel() {
     // GPIO edge. ISRs just set a flag that the task acts on.
     // Must exist before any ISR can fire (they no-op on null, but the task
     // blocks on it immediately).
-    uiWake = xSemaphoreCreateBinary();
+    uiWake = events::ui().sem;
 
     attachInterrupt(digitalPinToInterrupt(BOARD_TOUCH_INT), onTouchIrq, FALLING);
     attachInterrupt(digitalPinToInterrupt(BOARD_BOOT_BTN), onBoardBtnIrq, CHANGE);
@@ -3195,6 +3196,15 @@ static void runConsoleLine(char* line) {
         else if (arg && !strcasecmp(arg, "off")) power_mgmt::requestSleep(false);
         else if (arg) { Serial.println("[cmd] pm [on|off]"); return; }
         power_mgmt::report();
+        auto reportWaits = [](const char* task, const events::Signal& signal) {
+            Serial.printf("[wait] %s events=%lu timeouts=%lu\n", task,
+                          (unsigned long)signal.wakes.load(), (unsigned long)signal.timeouts.load());
+        };
+        reportWaits("link", events::link());
+        reportWaits("server", events::server());
+        reportWaits("sensors", events::sensors());
+        reportWaits("recorder", events::recorder());
+        reportWaits("ui", events::ui());
     } else if (!strcasecmp(cmd, "sd")) {
         // SD.cardType() is cached metadata. After a failed SD.begin() it is
         // NONE regardless of which initialization or filesystem stage failed.
@@ -3737,11 +3747,14 @@ void task(void*) {
             applyBacklight(lastBl);
         }
 
+        bool keyHeld = false;
+        const uint32_t pollMs = interacting || host || Serial || stopwatch.running ||
+                                segMatcher.busy() || ride_recorder::isRecording()
+                              ? UI_ACTIVE_TICK_MS : UI_IDLE_TICK_MS;
         // Left-side physical buttons, each with its own debounce/hold state.
         // BOOT (GPIO0): short press starts/stops the ride, hold 1.5 s opens the
         // power dialog. Side key (expander PC12): short press cycles the
-        // backlight. Interrupt-driven, with a 200 ms fallback poll; two
-        // consecutive LOW reads debounce noise.
+        // backlight. Interrupt-driven with a fallback poll.
         {
             bool irq = boardBtnIrq;
             boardBtnIrq = false;
@@ -3749,7 +3762,7 @@ void task(void*) {
             static int bootLow = 0;
             static uint32_t bootDownAt = 0, bootPoll = 0;
             static bool bootLong = false;
-            if (irq || bootLow > 0 || millis() - bootPoll > 200) {
+            if (irq || bootLow > 0 || millis() - bootPoll >= pollMs) {
                 bootPoll = millis();
                 if (digitalRead(BOARD_BOOT_BTN) == LOW) {
                     if (bootLow < 200) bootLow++;
@@ -3779,7 +3792,7 @@ void task(void*) {
 
             static int sideLow = 0;
             static uint32_t sidePoll = 0;
-            if (irq || sideLow > 0 || millis() - sidePoll > 200) {
+            if (irq || sideLow > 0 || millis() - sidePoll >= pollMs) {
                 sidePoll = millis();
                 if (board_side_button_pressed()) {
                     if (sideLow < 200) sideLow++;
@@ -3788,6 +3801,7 @@ void task(void*) {
                     sideLow = 0;
                 }
             }
+            keyHeld = bootLow || sideLow;
         }
 
         // Touch: interrupt-driven. getPoint() (an I2C read) runs when the
@@ -3796,7 +3810,7 @@ void task(void*) {
         if (touchOk) {
             static int16_t lastX = 0, lastY = 0;
             static uint32_t lastTouchPoll = 0;
-            if (touchIrq || touchWasDown || millis() - lastTouchPoll > 200) {
+            if (touchIrq || touchWasDown || millis() - lastTouchPoll >= pollMs) {
                 touchIrq = false;
                 lastTouchPoll = millis();
                 int16_t x[1], y[1];
@@ -3989,6 +4003,15 @@ void task(void*) {
         // comes through screenChanged/forceDraw, and lastDraw is left stale so
         // the frame after the modal closes paints immediately.
         const bool modalHoldsStill = powerOverlay || navPrompt;
+        const auto waitForInput = [&] {
+            mapPrerenderStep();
+
+            uint32_t waitMs = keyHeld || touchWasDown || forceDraw ? UI_ACTIVE_TICK_MS : pollMs;
+            if (!modalHoldsStill) events::limitWait(waitMs, millis() - lastDraw, 1000);
+            // Always yield between expensive passes, including partial maps.
+            if (waitMs < 10) waitMs = 10;
+            events::ui().wait(pdMS_TO_TICKS(waitMs));
+        };
         if (screenChanged || forceDraw ||
             (!modalHoldsStill && millis() - lastDraw >= 1000)) {
             lastDraw = millis();
@@ -4342,23 +4365,7 @@ void task(void*) {
             scrubBits = nullptr;
         }
 
-        // The epdiy path managed panel rails by hand here — poweron before an
-        // update, and a 1.5 s keep-alive so successive taps skipped the ~36 ms
-        // power-up. EPD_Painter owns its rails around each paint, so there is
-        // nothing to release.
-
-        mapPrerenderStep();
-
-        // Block until an input interrupt or a redraw request, with a fallback
-        // tick that still satisfies the slowest thing the loop owes anyone (the
-        // 200 ms touch-poll backstop). Was a flat 30 ms delay, i.e. ~33
-        // wakeups/s to discover there was nothing to do ~30 times out of 33.
-        //
-        // This only became worth fixing once light sleep worked: the SoC can
-        // only sleep when BOTH cores are idle, and tickless idle sizes each
-        // sleep by the shortest pending timer across them, so this task's tick
-        // was capping every sleep on core 1 at 30 ms.
-        xSemaphoreTake(uiWake, pdMS_TO_TICKS(UI_IDLE_TICK_MS));
+        waitForInput();
     }
 }
 
