@@ -8,8 +8,8 @@
 // The S3 has one radio. NimBLE owns it and keeps BLE connections running.
 // esp32-ant retunes passive scan windows to ANT while its receiver is open.
 // With window gating, tracking channels leave the gaps between slots to BLE.
-// Searches and older libraries need every window. ble_sensors::task owns the
-// scan and keeps light sleep off for as long as the ANT node is up.
+// The BLE task can park the passive scanner between synchronized slots.
+// Searches and active receive windows always retain the light sleep guard.
 //
 // Pairing follows the BLE policy: nothing is ever adopted on its own. A kind
 // only opens a channel once a device of that type is REMEMBERED (the library's
@@ -41,6 +41,11 @@ void setHold(bool on);
 bool hold();
 // The ANT node is up.
 bool radioActive();
+bool requiresAwake();        // continuous PM hold outside paced tracking
+void setWindowSleep(bool on);
+// BLE task only. True means the scan stopped: immediately re-run arbitration.
+bool waitForGap(bool allow);
+void scanStarted(bool ok);
 // Up, and every open channel is locked onto its master with nothing searching,
 // pairing or scanning: the MAC then opens the receiver only around each slot
 // and the scan windows in between stay BLE scan windows (the library's
@@ -102,6 +107,7 @@ const char* typeName(uint8_t devType);      // "HR" / "Power" / "Cadence" / "typ
 
 // One-screen status for the console.
 void printReport();
+void logWindows();
 // Print the next n frames the radio decodes, matched or not (bring-up aid:
 // what is actually on the air at 2457 MHz).
 void tap(int n);

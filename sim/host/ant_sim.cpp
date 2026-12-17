@@ -6,6 +6,10 @@ namespace ant_sensors {
 bool wanted() { return false; }
 bool pairPending() { return false; }
 bool radioActive() { return false; }
+bool requiresAwake() { return false; }
+bool waitForGap(bool) { return false; }
+void setWindowSleep(bool) {}
+void scanStarted(bool) {}
 bool timeSynced() { return false; }
 bool tracking(int) { return false; }
 bool anyTracking() { return false; }
@@ -24,6 +28,7 @@ void scanSet(bool) {}
 void setRadio(bool) {}
 void setHold(bool) {}
 void printReport() {}
+void logWindows() {}
 void printBootTrace() {}
 void tap(int) {}
 void types(bool) {}

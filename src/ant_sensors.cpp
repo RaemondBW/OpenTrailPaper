@@ -8,6 +8,15 @@
 #include "ble_sensors.h"
 #include "diag.h"
 #include "task_events.h"
+#include "ant_windows.h"
+#include <NimBLEDevice.h>
+#include <atomic>
+#include <esp_pm.h>
+#include <esp_timer.h>
+
+#ifdef PM_BLE_XTAL
+extern "C" bool board_ble_xtal_clock_ready();
+#endif
 
 namespace {
 
@@ -67,7 +76,9 @@ uint16_t periodForType(uint8_t t) {
 
 // Channel number == kind index.
 ant_node_t node;
-bool nodeUp = false;
+std::atomic<bool> nodeUp{false};
+ant_windows::Confidence confidence[ant_sensors::KIND_COUNT];  // under node.lock
+std::atomic<uint32_t> misses[ant_sensors::KIND_COUNT]{}, searches{0};
 // The remembered-device table, mirrored from the library's NVS store so the
 // UI can answer "is HR paired?" while the node is down (ant_node_known_device
 // needs a running node).
@@ -98,6 +109,10 @@ void onData(ant_node_t*, const ant_node_rx_t* rx, const uint8_t page[8], void*) 
     int k = kindOfChannel(rx->channel);
     if (k < 0) return;
     Kind& K = kinds[k];
+    // A burst may deliver multiple pages under one anchor. Only a new
+    // expected slot is evidence that we have learned the period.
+    const uint32_t slot = node.mac.ch[k].next_slot;
+    if (confidence[k].received(slot)) events::sensors().post();
     K.tracking = true;
     K.rssi = rx->rssi;
     K.pages = K.pages + 1;
@@ -119,7 +134,15 @@ void onEvent(ant_node_t*, uint8_t ch, uint8_t event, void*) {
     Ev e{};
     e.kind = (uint8_t)k;
     switch (event) {
+        case ANT_EVENT_RX_FAIL:
+            ++misses[k];
+            confidence[k].missed();
+            events::sensors().post();
+            break;
         case ANT_EVENT_RX_FAIL_GO_TO_SEARCH:
+            ++searches;
+            confidence[k] = {};
+            events::sensors().post();
             // CHANNEL_CLOSED is deliberately not a drop: we only close channels
             // ourselves (a node stop for a BLE hunt, forget, re-pair), and a
             // stop-and-reopen on the remembered id must not blank the field
@@ -147,6 +170,7 @@ void onPaired(ant_node_t*, uint8_t ch, const ant_node_device_t* dev, bool rememb
     int k = kindOfChannel(ch);
     if (k < 0) return;
     Kind& K = kinds[k];
+    confidence[k] = {};
     if (remembered) ant_known_put(&known, dev);   // mirror the table
     K.pairing = false;
     Ev e{};
@@ -452,7 +476,7 @@ static uint8_t s_ch = 0;
 static bool s_keepCrc = false;
 // Older esp32-ant versions retune every window and lack the gate controls.
 #ifdef ANT_ESPPHY_COEXIST_LEAD_US
-static bool s_gateOff = false;
+static std::atomic<bool> s_gateOff{false};
 #endif
 static uint8_t s_patch = 0;
 static uint8_t s_sync[4]; static bool s_syncOn = false;
@@ -505,7 +529,7 @@ void setMhz(uint16_t mhz) { s_mhz = mhz; applyKnobs(); Serial.printf("[ant] wind
 void setPatchMask(uint8_t m) { s_patch = m; applyKnobs(); Serial.printf("[ant] window patch mask 0x%02x (1 sync, 2 freq, 4 rate, 8 rxmax; 0 = all)\n", m); }
 void setGate(bool on) {
 #ifdef ANT_ESPPHY_COEXIST_LEAD_US
-    s_gateOff = !on; applyKnobs();
+    s_gateOff = !on; applyKnobs(); events::sensors().post();
     Serial.printf("[ant] window gate: %s\n", on ? "on (ANT windows only around its slots)"
                                                : "OFF (every scan window is ANT's)");
 #else
@@ -619,9 +643,146 @@ bool timeSynced() {
 #endif
 }
 
+// The BLE task alone starts/stops scans. Keep a dedicated PM lock throughout
+// acquisition and every receive window. The 1 Hz power tick is too slow to
+// protect individual slots. Other PM locks (USB, GPS, panel, BLE) still apply.
+static esp_pm_lock_handle_t windowLock = nullptr;
+static std::atomic<bool> enabled{true}, paced{false}, fault{false};
+// The BLE task checks the entire wake-to-scan path, including the cost of
+// resubmitting the controller command. Keep totals across A/B switches.
+static bool restarting = false;
+static uint32_t restartBy = 0;
+static std::atomic<uint8_t> lateRun{0};
+static std::atomic<uint32_t> gaps{0}, stoppedMs{0}, late{0}, failures{0};
+
+bool requiresAwake() { return nodeUp && !paced.load(); }
+void setWindowSleep(bool on) {
+    enabled = on;
+    if (on) { lateRun = 0; fault = false; }
+    diag::log("ant slots: requested %s", on ? "paced" : "continuous");
+    events::sensors().post();
+}
+
+static void failed(const char* why) {
+    paced = false;
+    fault = true;
+    ++failures;
+    diag::log("ant: continuous scan until rearmed (%s)", why);
+}
+
+void scanStarted(bool ok) {
+    if (!ok) {
+        if (!fault) failed("scan start");
+    } else if (restarting) {
+        if (static_cast<int32_t>(uint32_t(esp_timer_get_time()) - restartBy) > 0) {
+            ++late;
+            if (++lateRun >= 3) failed("repeated late restarts");
+        } else {
+            lateRun = 0;
+        }
+    }
+    restarting = false;
+}
+
+static ant_windows::Gap nextGap(uint32_t& stamp) {
+    ant_windows::Gap gap;
+    // Do not hold the MAC lock over a controller call, a log or a sleep.
+    auto lock = static_cast<SemaphoreHandle_t>(node.lock);
+    xSemaphoreTakeRecursive(lock, portMAX_DELAY);
+    stamp = static_cast<uint32_t>(esp_timer_get_time());
+    const uint32_t now = ant_espphy_ticks();
+    gap.blocked = node.mac.rx_on;
+    for (unsigned i = 0; i < ANT_MAC_MAX_CHANNELS; ++i) {
+        const auto& c = node.mac.ch[i];
+        if (c.state == ANT_MAC_CH_UNASSIGNED || c.state == ANT_MAC_CH_ASSIGNED) continue;
+        if (i >= KIND_COUNT || c.state != ANT_MAC_CH_TRACKING || !c.armed ||
+            !confidence[i].ready()) {
+            paced = false;
+            gap.blocked = true;
+            break;
+        }
+        if (!c.slot_done || c.hold) gap.blocked = true;
+        gap.add(static_cast<int32_t>(c.next_slot - now), c.window);
+    }
+    xSemaphoreGiveRecursive(lock);
+    return gap;
+}
+
+bool waitForGap(bool allow) {
+    if (!allow || !nodeUp || !windowLock || !enabled || fault ||
+        scanActive() || tapRemaining || pairPending() || !ble_sensors::sleepAllowed()
+#ifdef ANT_ESPPHY_COEXIST_LEAD_US
+        || s_gateOff
+#endif
+#ifdef PM_BLE_XTAL
+        || !board_ble_xtal_clock_ready()
+#endif
+    ) {
+        paced = false;
+        return false;
+    }
+
+    uint32_t stamp;
+    const auto gap = nextGap(stamp);
+    if (!gap.idleUs()) return false;
+
+    auto* scan = NimBLEDevice::getScan();
+    auto timer = static_cast<esp_timer_handle_t>(node.phy.win_timer);
+    if (!timer || !esp_timer_is_active(timer)) {
+        failed("window watchdog unavailable");
+        setRadio(false);
+        if (scan->isScanning()) scan->stop();
+        return true;
+    }
+    if (!scan->isScanning() || !scan->stop() || scan->isScanning()) {
+        failed("scan stop");
+        return !scan->isScanning();
+    }
+    // The driver's 1 ms abort timer is essential during an active controller
+    // event. Stop it only after synchronous cancellation has completed.
+    for (unsigned i = 0; node.phy.win_active && i < 12; ++i) vTaskDelay(1);
+    if (node.phy.win_active) {
+        failed("controller still active");
+        return true;
+    }
+    if (esp_timer_stop(timer) != ESP_OK) {
+        failed("watchdog stop");
+        if (!esp_timer_is_active(timer)) setRadio(false);
+        return true;
+    }
+    const uint32_t start = static_cast<uint32_t>(esp_timer_get_time());
+    const uint32_t waitUs = gap.idleUs(start - stamp);
+    if (waitUs) {
+        paced = true;
+        ESP_ERROR_CHECK(esp_pm_lock_release(windowLock));
+        // A connection, pairing action or changed schedule interrupts the
+        // wait. Round down and leave restart time before the MAC opens RX.
+        events::sensors().wait(pdMS_TO_TICKS(waitUs / 1000));
+        ESP_ERROR_CHECK(esp_pm_lock_acquire(windowLock));
+        uint32_t elapsed = static_cast<uint32_t>(esp_timer_get_time()) - start;
+        ++gaps;
+        stoppedMs += elapsed / 1000;
+        restartBy = start + waitUs + ant_windows::restartUs;
+        restarting = true;
+    }
+    // Always restore the watchdog before allowing ANY new scan. If that
+    // fails, tear down the hook while the scanner is still stopped.
+    if (esp_timer_start_periodic(timer, 1000) != ESP_OK) {
+        failed("watchdog restart");
+        setRadio(false);
+    }
+    return true;
+}
+
 void setRadio(bool on) {
     if (on == nodeUp) return;
     if (on) {
+        for (auto& c : confidence) c = {};
+#ifdef PM_BLE_XTAL
+        if (!windowLock && esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "ant-slot", &windowLock) != ESP_OK)
+            windowLock = nullptr;
+#endif
+        if (windowLock) ESP_ERROR_CHECK(esp_pm_lock_acquire(windowLock));
         ant_node_config_t cfg{};
         cfg.on_data = onData;
         cfg.on_event = onEvent;
@@ -631,6 +792,7 @@ void setRadio(bool on) {
         cfg.coexist = true;     // NimBLE keeps the controller; we ride its scan
         ant_espphy_status_t s = ant_node_start(&node, &cfg);
         if (s != ANT_ESPPHY_OK) {
+            if (windowLock) ESP_ERROR_CHECK(esp_pm_lock_release(windowLock));
             Serial.printf("[ant] start failed: %s\n", ant_espphy_status_str(s));
             Ev e{};
             e.type = EV_START_FAIL;
@@ -638,6 +800,13 @@ void setRadio(bool on) {
             post(e);
             // Give up on any pair request rather than retrying every second.
             for (int k = 0; k < KIND_COUNT; ++k) kinds[k].pairing = false;
+            return;
+        }
+        if (!node.phy.win_timer || !esp_timer_is_active(static_cast<esp_timer_handle_t>(node.phy.win_timer))) {
+            // Never allow a test-format scan without a working abort timer.
+            ant_node_stop(&node);
+            if (windowLock) ESP_ERROR_CHECK(esp_pm_lock_release(windowLock));
+            failed("no window watchdog at startup");
             return;
         }
         nodeUp = true;
@@ -650,8 +819,11 @@ void setRadio(bool on) {
         // keeps anyTracking() true, which is what makes the arbiter bring ANT
         // straight back after the hunt. A sensor that is really gone falls to
         // the feed task's staleness check like any other.
+        paced = false;
+        restarting = false;
         ant_node_stop(&node);
         nodeUp = false;
+        if (windowLock) ESP_ERROR_CHECK(esp_pm_lock_release(windowLock));
     }
 }
 
@@ -816,11 +988,33 @@ bool pairDevice(uint8_t devType, uint16_t devNum, uint8_t trans) {
     return true;
 }
 
+static const char* windowMode() {
+    return !enabled ? "disabled" : fault ? "fallback" : paced ? "paced" : "continuous";
+}
+
+// Compare differences between reports over the same interval as the board
+// current and PM logs. Time with the scan off is only an opportunity to sleep.
+void logWindows() {
+    if (!nodeUp) return;
+    diag::log("ant slots: %s gaps=%lu wait_ms=%lu late=%lu faults=%lu search_returns=%lu",
+              windowMode(), (unsigned long)gaps.load(), (unsigned long)stoppedMs.load(),
+              (unsigned long)late.load(), (unsigned long)failures.load(), (unsigned long)searches.load());
+    for (int k = 0; k < KIND_COUNT; ++k) {
+        if (!kinds[k].pages && !misses[k]) continue;
+        diag::log("ant slot: %s tracking=%d pages=%lu misses=%lu", kinds[k].name,
+                  (int)kinds[k].tracking, (unsigned long)kinds[k].pages, (unsigned long)misses[k].load());
+    }
+}
+
 void printReport() {
     Serial.printf("[ant] radio %s (coexist: rides NimBLE's passive scan)%s\n",
                   nodeUp ? "UP" : "down",
                   !nodeUp ? "" : timeSynced() ? " - time-synced, BLE scans between slots"
                                               : " - listening on every window");
+    Serial.printf("  slots: %s gaps=%lu wait_ms=%lu late=%lu faults=%lu search_returns=%lu\n",
+                  windowMode(),
+                  (unsigned long)gaps.load(), (unsigned long)stoppedMs.load(),
+                  (unsigned long)late.load(), (unsigned long)failures.load(), (unsigned long)searches.load());
     Link ls[KIND_COUNT];
     links(ls);
     for (int k = 0; k < KIND_COUNT; ++k) {
@@ -833,6 +1027,7 @@ void printReport() {
         }
         Serial.printf("  %-8s #%-5u %-10s rssi %4d dBm  %lu pages", l.kind, l.deviceNum,
                       st, l.rssi, (unsigned long)l.pages);
+        Serial.printf(" misses=%lu", (unsigned long)misses[k].load());
         if (l.lastPageMs) Serial.printf("  last %.1f s ago", (millis() - l.lastPageMs) / 1000.0f);
         Serial.println();
     }

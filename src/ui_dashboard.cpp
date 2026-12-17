@@ -2827,7 +2827,7 @@ static void printConsoleHelp() {
     Serial.println("  power                battery voltage + draw (mA) + full fuel-gauge state");
     Serial.println("  aux                  optional Qwiic sensors: baro / accel / compass");
     Serial.println("  sensors              paired/connected MACs + everything seen this session");
-    Serial.println("  ant [pair|forget <kind>]  ANT+ sensors on the ESP32 radio: status / pair nearby / forget");
+    Serial.println("  ant [pair|forget <kind>|sleep on|off]  ANT+ status, pairing and slot sleep");
     Serial.println("  mesh                 node state, neighbours, messages, counters");
     Serial.println("  mesh send <text>     broadcast a message to the channel");
     Serial.println("  mesh preset [name]   list / set the modem preset (how fast)");
@@ -3082,6 +3082,10 @@ static void runConsoleLine(char* line) {
             ant_sensors::setPatchMask(what ? (uint8_t)strtoul(what, nullptr, 16) : 0);
         } else if (sub && !strcasecmp(sub, "crc")) {
             ant_sensors::setKeepCrc(what && !strcasecmp(what, "keep"));
+        } else if (sub && !strcasecmp(sub, "sleep")) {
+            if (what && (!strcasecmp(what, "on") || !strcasecmp(what, "off")))
+                ant_sensors::setWindowSleep(!strcasecmp(what, "on"));
+            ant_sensors::printReport();
         } else if (sub && !strcasecmp(sub, "gate")) {
             ant_sensors::setGate(!what || strcasecmp(what, "off"));
         } else if (sub && !strcasecmp(sub, "ch")) {

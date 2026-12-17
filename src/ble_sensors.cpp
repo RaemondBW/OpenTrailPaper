@@ -883,6 +883,31 @@ void task(void*) {
             }
         }
 
+        // Start or resume the passive scan before doing potentially blocking
+        // battery reads. The ANT watchdog must be running first.
+        if (antNow) {
+            if (scan->isScanning() && !antScan) scan->stop();   // a hunt's tail
+            // Node BEFORE scan: the controller calls the scan's window-start
+            // and -cancel callbacks through pointers captured when the scan
+            // is created, so the ANT hooks must be installed first or the
+            // windows are never retargeted (only the reschedule hook, which
+            // goes through the function table, would fire).
+            if (!ant_sensors::radioActive()) {
+                if (scan->isScanning()) { scan->stop(); antScan = false; }
+                ant_sensors::setRadio(true);
+            }
+            if (ant_sensors::radioActive() && !scan->isScanning()) {
+                scan->setActiveScan(false);
+                // NimBLE takes milliseconds. Stay below esp32-ant's 12.5 ms
+                // lead time so a window starts before each expected frame.
+                constexpr uint16_t intervalMs = 10;
+                scan->setInterval(intervalMs);
+                scan->setWindow(intervalMs);
+                antScan = scan->start(0, false, true);
+                ant_sensors::scanStarted(antScan);
+            }
+        }
+
         // Only read sensors that cannot push changes. No extra timer, scan,
         // or reconnect for a battery, and no GATT reads during a long stop.
         for (int k = 0; k < KIND_COUNT; ++k) {
@@ -903,30 +928,6 @@ void task(void*) {
             if (uint32_t(millis() - last) > 5000) {
                 diag::log("radar stream silent; reconnecting");
                 sensors[KIND_RADAR].client->disconnect();
-            }
-        }
-
-        // Restart the perpetual passive scan if a connect stopped it.
-        if (antNow) {
-            if (scan->isScanning() && !antScan) scan->stop();   // a hunt's tail
-            // Node BEFORE scan: the controller calls the scan's window-start
-            // and -cancel callbacks through pointers captured when the scan
-            // is created, so the ANT hooks must be installed first or the
-            // windows are never retargeted (only the reschedule hook, which
-            // goes through the function table, would fire).
-            if (!ant_sensors::radioActive()) {
-                if (scan->isScanning()) { scan->stop(); antScan = false; }
-                ant_sensors::setRadio(true);
-            }
-            if (!scan->isScanning()) {
-                scan->setActiveScan(false);
-                // NimBLE takes milliseconds. Stay below esp32-ant's 12.5 ms
-                // lead time so a window starts before each expected frame.
-                constexpr uint16_t intervalMs = 10;
-                scan->setInterval(intervalMs);
-                scan->setWindow(intervalMs);
-                scan->start(0, false, true);
-                antScan = true;
             }
         }
 
@@ -980,7 +981,10 @@ void task(void*) {
         if (now - lastSleepReport >= 60000) {
             lastSleepReport = now;
             reportSleep();
+            ant_sensors::logWindows();
         }
+        if (ant_sensors::waitForGap(antNow && antScan && !lookNow && !manual &&
+                                    !scanHeld && !pendingConnect)) continue;
         // The expiry sweep and scan pacing still need a clock when in use.
         const bool active = paired || connected || expiring || manual || pendingConnect || antWant;
         events::sensors().wait(pdMS_TO_TICKS(active ? 1000 : 15000));
@@ -1027,12 +1031,10 @@ void reportSleep() {
     }
 }
 
-// An ANT node that is up holds the CPU awake, tracking or not: the scan
-// windows are its radio, the window abort runs from an esp_timer and the MAC
-// from a task, and none of that has been tried under light sleep (the
-// established-link sleep path above only knows BLE connections).
+// Synchronized ANT+ has a per-window PM lock. Keep the slow power policy
+// in charge of BLE discovery and continuous ANT+ acquisition.
 bool radioBusy() {
-    return huntingRadio || ant_sensors::radioActive();
+    return huntingRadio || ant_sensors::requiresAwake();
 }
 
 uint32_t connectedMask() {
