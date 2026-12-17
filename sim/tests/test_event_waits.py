@@ -1,6 +1,7 @@
 """Idle work should stop without losing the first event after a long wait."""
 import re
 import time
+from pathlib import Path
 
 import pytest
 
@@ -52,3 +53,19 @@ def test_gps_dot_jitter_preserves_raw_count(device):
     draws, skipped, _ = counters(device)
     assert draws - start[0] <= 1  # allow clock rollover
     assert skipped - start[1] >= 3
+
+
+def test_console_dump_name_and_overflow(device):
+    name = "memfault-" + "0123456789abcdef" * 2 + ".log"
+    path = Path(device.sd) / "logs" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"x" * 256)
+    lines = "\n".join(device.console("diag sd " + name + " 256 0", wait_ms=1000))
+    assert "begin path=/logs/" + name in lines, lines
+    offsets = re.findall(r"\[sdlog\] data ([0-9a-f]+) ", lines)
+    assert [int(x, 16) for x in offsets] == list(range(0, 256, 20))
+    assert "end offset=256 expected=256 complete=1" in lines, lines
+    for invalid in (name.replace("0", "/"), name.replace("b", "z"), "../bad.log"):
+        assert "[cmd] diag sd" in "\n".join(device.console("diag sd " + invalid))
+    assert "[ui] rendered=" not in "\n".join(device.console("x" * 96 + "pm"))
+    counters(device)

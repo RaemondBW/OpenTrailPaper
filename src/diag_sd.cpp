@@ -34,7 +34,7 @@ constexpr size_t kBlock = 4096;
 constexpr uint32_t kStallMs = 5000;
 
 struct Job {
-    char path[48];
+    char path[64];
     size_t start;
     size_t end;
 };
@@ -81,7 +81,7 @@ void dumpTask(void* arg) {
             size_t len = got - i < kLineBytes ? got - i : kLineBytes;
             char line[72];
             int n = snprintf(line, sizeof(line), "[sdlog] data %08x ",
-                             (unsigned)(offset + i));
+                             (unsigned)offset);  // already advanced after each line
             static const char hex[] = "0123456789abcdef";
             for (size_t k = 0; k < len; ++k) {
                 line[n++] = hex[block[i + k] >> 4];
@@ -120,6 +120,16 @@ bool diag::validLogName(const char* name) {
     return true;
 }
 
+// A core can contain private state. Keep the BLE log allowlist unchanged.
+bool diag::validSerialLogName(const char* name) {
+    if (validLogName(name)) return true;
+    if (!name || strlen(name) != 45 || strncmp(name, "memfault-", 9) ||
+        strcmp(name + 41, ".log")) return false;
+    for (int i = 9; i < 41; ++i)
+        if (!isxdigit((unsigned char)name[i])) return false;
+    return true;
+}
+
 void diag::listSDLogs() {
     if (!cardFree()) {
         Serial.println("[sdlog] unavailable: card missing, recording, or USB host owns card");
@@ -151,7 +161,7 @@ void diag::dumpSDToSerial(const char* name, long offset, size_t maxBytes) {
     if (maxBytes < 256 || maxBytes > 262144) {
         Serial.println("[sdlog] use diag sd [file] [256..262144 bytes] [offset]"); return;
     }
-    if (name && !validLogName(name)) {
+    if (name && !validSerialLogName(name)) {
         Serial.println("[sdlog] file must be a name in /logs (diag sd ls)"); return;
     }
     if (!cardFree()) {

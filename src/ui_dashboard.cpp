@@ -3188,7 +3188,7 @@ static void runConsoleLine(char* line) {
             }
             if (tok && !isdigit((unsigned char)tok[0])) {
                 file = tok;
-                bad = !diag::validLogName(file);
+                bad = !diag::validSerialLogName(file);
                 tok = strtok(nullptr, " \t");
             }
             unsigned long bytes = 131072;
@@ -3417,8 +3417,9 @@ static void runConsoleLine(char* line) {
 // firmware (a second reader would race it for bytes). Commands drive the UI for
 // profiling and the flash/GPS iteration loop; see printConsoleHelp().
 void pollSerialCommands() {
-    static char buf[48];
+    static char buf[96];  // diag sd memfault-<32 hex>.log <bytes> <offset>
     static uint8_t n = 0;
+    static bool overflow = false;
     while (Serial.available() > 0) {
         if (agnssRxRemaining > 0) {           // raw AGNSS byte-stream mode
             uint8_t b = (uint8_t)Serial.read();
@@ -3433,12 +3434,13 @@ void pollSerialCommands() {
         if (c == '\r') continue;
         if (c == '\n') {
             buf[n] = 0;
-            if (n) runConsoleLine(buf);
+            if (!overflow && n) runConsoleLine(buf);
+            overflow = false;
             n = 0;
         } else if (n < sizeof(buf) - 1) {
             buf[n++] = (char)c;
         } else {
-            n = 0;   // overflow — drop the line
+            overflow = true;  // discard through newline, including any command suffix
         }
     }
 }
