@@ -567,6 +567,7 @@ print('GPS prewake, multi-batch cadence, missing burst and phase change passed')
 
 # Exercise the production callback/task observation state, including unsigned
 # timer wrap and conservative fallback only after measured sleep on this link.
+subprocess.run([str(build('sensor-discovery', (ROOT / 'tools/power_test/test_sensor_discovery.cpp').read_text()))], check=True)
 sensor_source = (ROOT / 'src/ble_sensors.cpp').read_text()
 sensor_watch = sensor_source[sensor_source.index('struct SleepWatch {'):sensor_source.index('// Crank state for cadence-from-power-meter')]
 sensor_test = common + r'''
@@ -574,7 +575,7 @@ sensor_test = common + r'''
 #define PM_BLE_XTAL 1
 using SensorKind=int;
 constexpr int KIND_COUNT=3;
-struct {const char* name="test";} sensors[KIND_COUNT];
+struct {const char* name="test"; bool connected=false;} sensors[KIND_COUNT];
 uint32_t measuredSleep=0;
 namespace power_mgmt {
  void sleepStats(uint32_t& ok,uint32_t& rejected,uint64_t& us){ok=measuredSleep;rejected=0;us=0;}
@@ -597,8 +598,26 @@ int main() {
  nowMs=1000; noteNotification(0); nowMs=2000; noteNotification(0);
  assert(w.notifications==2 && w.lastMs==2000 && w.maxGapMs==1000);
  assert(!w.silentAfterSleep(3000,5));
- sensorSleepFallback(0,"test"); assert(!sensorSleepEnabled && fallbacks==1);
+ sensorSleepFallback(0,"test"); assert(!sensorSleepAllowed() && fallbacks==1);
  sensorSleepFallback(0,"again"); assert(fallbacks==1);
+ sensors[1].connected=true;
+ auto service = [&](uint32_t t, bool parked=false) {
+   for(auto& watch : sleepWatch) watch.lastMs=t;
+   serviceSensorSleep(t,5,parked);
+ };
+ service(100); service(150000);
+ assert(!sensorSleepAllowed()); // missing strap. Other links cannot rearm it.
+ sensors[0].connected=true; service(160000);
+ service(280000,true); service(290000); service(409999);
+ assert(!sensorSleepAllowed());
+ service(410000);
+ assert(sensorSleepMode==SleepTrial && w.sleepAtConnect==5);
+ service(411000); service(711000); assert(sensorSleepMode==SleepTrial);
+ serviceSensorSleep(711001,6,false); assert(sensorSleepMode==SleepArmed);
+ sensorSleepFallback(0,"after cafe"); service(720000); service(840000);
+ assert(sensorSleepMode==SleepTrial);
+ sensorSleepFallback(0,"failed trial"); service(850000); service(990000);
+ assert(sensorSleepMode==SleepOff && !sensorSleepAllowed());
 }
 '''
 subprocess.run([str(build('sensor-sleep-watch',sensor_test))],check=True)

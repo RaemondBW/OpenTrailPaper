@@ -1,5 +1,6 @@
 #include "task_events.h"
 #include "ble_sensors.h"
+#include "sensor_discovery.h"
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
@@ -84,24 +85,72 @@ struct SleepWatch {
     }
 };
 SleepWatch sleepWatch[KIND_COUNT];
+// A nonnegative value names the sensor that must return to health before
+// a retry. Explicit OFF and a failed trial are never automatically rearmed.
+enum SleepMode : int { SleepOff = -1, SleepArmed = -2, SleepTrial = -3 };
 #ifdef PM_SENSOR_SLEEP
 #ifndef PM_BLE_XTAL
 #error "Sensor sleep requires the MAIN_XTAL controller profile"
 #endif
-std::atomic<bool> sensorSleepEnabled{true};
+std::atomic<int> sensorSleepMode{SleepArmed};
 #else
-std::atomic<bool> sensorSleepEnabled{false};
+std::atomic<int> sensorSleepMode{SleepOff};
 #endif
 uint32_t sleepCount() {
     uint32_t ok, rejected; uint64_t us;
     power_mgmt::sleepStats(ok, rejected, us);
     return ok;
 }
+bool sensorSleepAllowed() {
+    const int mode = sensorSleepMode.load();
+    return mode == SleepArmed || mode == SleepTrial;
+}
 void sensorSleepFallback(SensorKind kind, const char* reason) {
-    if (!sensorSleepEnabled.exchange(false)) return;
-    // A conservative correlation, not proof that sleep caused the loss. The
-    // PM task restores CPU/modem holds; retain the reason even if SD is down.
-    diag::log("sensor sleep fallback: %s %s after sleep; established-link sleep OFF this boot", sensors[kind].name, reason);
+    int mode = sensorSleepMode.load();
+    if (mode != SleepArmed && mode != SleepTrial) return;
+    const int next = mode == SleepTrial ? int(SleepOff) : int(kind);
+    if (!sensorSleepMode.compare_exchange_strong(mode, next)) return;
+    diag::log("sensor sleep fallback: %s %s after sleep, %s", sensors[kind].name, reason,
+              next == SleepOff ? "retry failed, staying awake with sensors" : "waiting for stable data");
+}
+
+// Sensor task only. A strap turning off at a stop shouldn't cost the rest
+// of a ride. Require continuous fresh notifications from the affected kind
+// and all other connected sensors. A second failure stops the experiment.
+void serviceSensorSleep(uint32_t now, uint32_t sleeps, bool parked) {
+    static int previous = SleepOff;
+    static uint32_t since = 0, baseline = 0, lastSet = 0, lastConnections = 0;
+    int mode = sensorSleepMode.load();
+    if (mode == SleepOff || mode == SleepArmed) { previous = mode; return; }
+    uint32_t active = 0, connections = 0;
+    bool healthy = !parked;
+    for (int k = 0; k < KIND_COUNT; ++k) {
+        if (!sensors[k].connected) continue;
+        active |= 1u << k;
+        connections += sleepWatch[k].connections.load();
+        healthy &= sleepWatch[k].ageMs(now) < 5000;
+    }
+    if (!active || (mode >= 0 && !(active & (1u << mode))) || !healthy) {
+        previous = SleepOff;
+        return;
+    }
+    if (previous != mode || lastSet != active || lastConnections != connections) {
+        previous = mode;
+        lastSet = active;
+        lastConnections = connections;
+        since = now;
+        baseline = sleeps;
+        return;
+    }
+    if (mode == SleepTrial) {
+        if (now - since >= 300000 && sleeps != baseline &&
+            sensorSleepMode.compare_exchange_strong(mode, SleepArmed))
+            diag::log("sensor sleep: stable retry confirmed");
+    } else if (now - since >= 120000) {
+        for (auto& w : sleepWatch) w.sleepAtConnect = sleeps;
+        if (sensorSleepMode.compare_exchange_strong(mode, SleepTrial))
+            diag::log("sensor sleep: stable notifications for 120s, retrying");
+    }
 }
 void noteNotification(SensorKind kind) {
     auto& w = sleepWatch[kind];
@@ -121,6 +170,8 @@ struct CrankState {
     bool primed = false;
 };
 CrankState crankFromPower;
+// Protected by the ride-state mutex. A disconnect only clears its own data.
+int cadenceSource = -1;
 CrankState crankFromCsc[KIND_COUNT];   // per CSC link (Cadence / Speed slots)
 wheel_speed::Estimator wheelEst[KIND_COUNT];   // per CSC link
 
@@ -253,17 +304,12 @@ void onPowerNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool)
     // cadenceFromCrank correctly returns nothing and the sensor was never
     // marked connected until the rider happened to be pedalling.
     const bool hasCrank = (flags & 0x0020) && len >= off + 4;
-    static uint16_t lastRevs = 0;
-    static bool haveLastRevs = false;
     bool crankStopped = false;
     if (hasCrank) {
         uint16_t revs = data[off] | (data[off + 1] << 8);
         uint16_t t = data[off + 2] | (data[off + 3] << 8);
+        crankStopped = crankFromPower.primed && revs == crankFromPower.revs;
         cad = cadenceFromCrank(crankFromPower, revs, t);
-        // Not turning: report a real zero rather than holding the last value.
-        crankStopped = haveLastRevs && revs == lastRevs;
-        lastRevs = revs;
-        haveLastRevs = true;
     }
 
     uint16_t w = watts < 0 ? 0 : (uint16_t)watts;
@@ -281,6 +327,7 @@ void onPowerNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool)
         if (hasCrank) {
             s.cadenceConnected = true;
             s.cadenceMs = millis();
+            if (cad != 0xFF || crankStopped) cadenceSource = KIND_POWER;
             if (cad != 0xFF) s.cadenceRpm = cad;
             else if (crankStopped) s.cadenceRpm = 0;
         }
@@ -331,6 +378,7 @@ void ingestCrank(SensorKind kind, const wheel_speed::Measurement& m) {
     const uint8_t cad = cadenceFromCrank(crankFromCsc[kind], m.crankRevs, m.crankTime);
     if (cad == 0xFF && !crankStopped) return;
     g_state.with([&](RideState& s) {
+        cadenceSource = kind;
         s.cadenceRpm = cad != 0xFF ? cad : 0;
         s.cadenceMs = now;
         s.cadenceConnected = true;
@@ -376,10 +424,15 @@ void onRadarNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool)
 constexpr int MAX_CANDIDATES = 12;
 ble_sensors::Candidate candidates[MAX_CANDIDATES];
 int candidateCount = 0;
+// An explicit selection gets first chance even when both bikes are nearby.
+// Release the preference after connection or 15 s. Guarded by candMutex.
+struct Selection { char addr[18] = ""; uint32_t at = 0; };
+Selection selected[KIND_COUNT];
 SemaphoreHandle_t candMutex = nullptr;
-bool scanAlways = false;
+std::atomic<bool> scanAlways{false};
+std::atomic<bool> pairRequested{false};
 std::atomic<bool> scanHeld{false};
-uint32_t lastActivityMs = 0;
+std::atomic<uint32_t> lastActivityMs{0};
 // When any paired sensor was last actually connected, and whether one ever has
 // been this boot. Gates the interaction-triggered hunt: see the task loop.
 uint32_t lastLinkMs = 0;
@@ -388,7 +441,7 @@ bool everLinked = false;
 // connected. Read by power_mgmt at 1 Hz — see radioBusy() in the header.
 volatile bool huntingRadio = false;
 
-void noteCandidate(const NimBLEAdvertisedDevice* dev, uint8_t kindsMask) {
+uint8_t noteCandidate(const NimBLEAdvertisedDevice* dev, uint8_t kindsMask) {
     xSemaphoreTake(candMutex, portMAX_DELAY);
     std::string addrStr = dev->getAddress().toString();
     const char* addr = addrStr.c_str();
@@ -412,7 +465,15 @@ void noteCandidate(const NimBLEAdvertisedDevice* dev, uint8_t kindsMask) {
                      name.c_str());
         }
     }
+    const uint32_t now = millis();
+    for (int k = 0; k < KIND_COUNT; ++k) {
+        auto& choice = selected[k];
+        if (!choice.addr[0]) continue;
+        if (now - choice.at >= 15000) choice.addr[0] = 0;
+        else if (strcasecmp(choice.addr, addr)) kindsMask &= ~(1 << k);
+    }
     xSemaphoreGive(candMutex);
+    return kindsMask;
 }
 
 class ScanCallbacks : public NimBLEScanCallbacks {
@@ -430,7 +491,7 @@ class ScanCallbacks : public NimBLEScanCallbacks {
                 name.find("Varia") == 0) mask |= 1 << KIND_RADAR;
         }
         if (!mask) return;
-        noteCandidate(dev, mask);
+        mask = noteCandidate(dev, mask);
 
         std::string addr = dev->getAddress().toString();
         for (int k = 0; k < KIND_COUNT; ++k) {
@@ -460,6 +521,16 @@ class ScanCallbacks : public NimBLEScanCallbacks {
 
 void markDisconnected(SensorKind kind) {
     g_state.with([&](RideState& s) {
+        if (cadenceSource == kind) {
+            s.cadenceRpm = 0xFF;
+            s.cadenceMs = 0;
+            cadenceSource = -1;
+        }
+        if (kind == KIND_POWER || isCsc(kind)) {
+            s.cadenceConnected = cadenceSource >= 0 ||
+                (kind != KIND_CSC && sensors[KIND_CSC].connected && sensors[KIND_CSC].hasCrank) ||
+                (kind != KIND_POWER && sensors[KIND_POWER].connected && crankFromPower.primed);
+        }
         switch (kind) {
             case KIND_RADAR:
                 s.radar = RadarState{};
@@ -475,7 +546,6 @@ void markDisconnected(SensorKind kind) {
                 break;
             case KIND_CSC:
             case KIND_SPEED: {
-                if (kind == KIND_CSC) s.cadenceConnected = false;
                 // Still a wheel source if the OTHER CSC link has one.
                 const SensorKind other = kind == KIND_CSC ? KIND_SPEED : KIND_CSC;
                 if (!(sensors[other].connected && sensors[other].hasWheel)) {
@@ -542,6 +612,7 @@ void moveCscPairing(SensorKind from, SensorKind to) {
     // Keep the hunt alive long enough to reconnect it in its new slot.
     lastLinkMs = millis();
     everLinked = true;
+    pairRequested = true;
     lastActivityMs = millis(); events::sensors().post();
 }
 
@@ -596,6 +667,11 @@ bool connectSensor(SensorKind kind) {
         crankFromCsc[kind] = CrankState{};
     }
 
+    if (kind == KIND_POWER) {
+        // A sleeping meter can restart its revolution and event counters.
+        crankFromPower = CrankState{};
+        memset(powerRingTimes, 0, sizeof(powerRingTimes));
+    }
     sleepWatch[kind].sleepAtConnect = sleepCount();
     sleepWatch[kind].lastMs = millis();
     ++sleepWatch[kind].connections;
@@ -620,6 +696,9 @@ bool connectSensor(SensorKind kind) {
 
     sensor.connected = true;
     sensor.connectedAtMs = millis();
+    xSemaphoreTake(candMutex, portMAX_DELAY);
+    if (!strcasecmp(selected[kind].addr, sensor.addr.toString().c_str())) selected[kind].addr[0] = 0;
+    xSemaphoreGive(candMutex);
 
     // Read the Device Information Service (0x180A) for a human-readable make:
     // Manufacturer Name (0x2A29) + Model Number (0x2A24). Many sensors have no
@@ -690,87 +769,34 @@ void begin() {
 
 void task(void*) {
     NimBLEScan* scan = NimBLEDevice::getScan();
+    SensorDiscovery discovery;
     for (;;) {
-        // "All connected" means every PAIRED sensor is connected. A kind the
-        // user never paired (no saved address) can never connect, so counting
-        // it here would leave allConnected=false forever and keep the radio
-        // active-scanning for the entire ride (recording holds wantScan true) —
-        // burning power hunting for a power meter / cadence sensor that doesn't
-        // exist. Only paired kinds gate scanning; once they're up, scanning stops.
-        bool anyPaired = false;
-        bool allConnected = true;
+        uint32_t paired = 0, connected = 0;
         for (int k = 0; k < KIND_COUNT; ++k) {
-            bool paired = settings::sensorAddrCount(k) > 0;
-            anyPaired |= paired || sensors[k].connected;
-            if (paired && !sensors[k].connected) allConnected = false;
+            if (settings::sensorAddrCount(k)) paired |= 1u << k;
+            if (sensors[k].connected) connected |= 1u << k;
         }
-
-        // A link event — any paired sensor currently up — marks "sensors are in
-        // play today". Refreshed while connected (not just on the connect), so
-        // an HR strap that drops NEAR the end of a long ride still counts as
-        // recent afterwards.
-        for (int k = 0; k < KIND_COUNT; ++k) {
-            if (sensors[k].connected) { lastLinkMs = millis(); everLinked = true; }
+        const uint32_t scanNow = millis();
+        if (connected) { lastLinkMs = scanNow; everLinked = true; }
+        const bool sensorsRecent = everLinked && scanNow - lastLinkMs < 15 * 60 * 1000;
+        const bool recording = ride_recorder::isRecording();
+        const bool navigating = routes::navActive();
+        bool moving = false;
+        if (recording || navigating) {
+            g_state.with([&](RideState& s) {
+                moving = s.deviceMoving || s.speedKmh > 5.0f ||
+                    (s.powerW != 0xFFFF && s.powerW > 0 && scanNow - s.powerMs < 5000) ||
+                    (s.cadenceRpm != 0xFF && s.cadenceRpm > 0 && scanNow - s.cadenceMs < 5000);
+            });
         }
-
-        // Only scan when it's actually useful: while recording or navigating,
-        // while the Sensors screen is open, in the first moments after power-on
-        // (the trailhead flow: switch on wearing the strap, sensors appear
-        // before the ride starts), or shortly after the user interacts WHILE
-        // sensors have been seen recently. That last condition is load-bearing:
-        // a bare touch used to arm a 30 s hunt, so anything that kept touching
-        // the glass — a jacket in a bag, a cable resting on the screen — held
-        // the radio (and through power_mgmt the whole SoC) out of sleep for
-        // hours at ~175 mA. Aug 15-16 logs: two full days with zero light-sleep
-        // samples, every one of them 'sensor hunt ON' with no rider anywhere
-        // near the bike. A midnight menu-poker who is hours from their last
-        // sensor contact does not want a scan; a rider whose strap dropped out
-        // at the coffee stop does, and still gets one.
-        const bool sensorsRecent = everLinked && millis() - lastLinkMs < 15 * 60 * 1000;
-        // A ride parked in a long auto-pause does NOT hunt: the sensors are
-        // asleep or heading there (an Assioma naps within minutes of the
-        // cranks stopping), and a hunt would hold the CPU awake for a stop
-        // that could last an hour. The moment the ride resumes, this term
-        // flips back and the hunt restarts with its full first-minute
-        // continuous look — reconnection happens as the rider pulls away,
-        // at full radio quality.
-        const bool ridingNow = ride_recorder::isRecording() &&
-                               !ride_recorder::longAutoPaused();
-        // scanAlways stands on its own, OUTSIDE the allConnected gate. That
-        // gate is vacuously true with nothing paired, and the Sensors screen
-        // and the app's scan exist precisely to pair the first sensor — a
-        // factory-fresh device that cannot scan can never pair anything.
-        // (Every device had pairings until a factory reset exposed this.)
-        bool wantScan = scanAlways ||
-                        (!allConnected &&
-                         (ridingNow || routes::navActive() || millis() < 90000 ||
-                          (millis() - lastActivityMs < 30000 && sensorsRecent)));
-
-        // A sensor that is actually coming back — the meter waking on the first
-        // pedal stroke, a strap re-wetting — starts advertising within seconds,
-        // so the first minute of a hunt looks continuously. After that the
-        // missing sensor probably isn't coming back this ride (left at home,
-        // flat cell) and every scan second costs light sleep (power_mgmt holds
-        // the SoC awake for the hunt), so drop to a 5 s look every 30 s: a
-        // reappearing sensor is picked up within half a minute, and the radio
-        // — and CPU — sleep through the other five-sixths of a long hunt.
-        static uint32_t huntStartMs = 0;
-        // Resuming from an auto-pause restarts the continuous minute even if a
-        // hunt clock was already running: screen taps during a coffee stop can
-        // keep wantScan alive (activity term) long enough that the clock reads
-        // "old" by the time the rider pulls away, which would put the comeback
-        // — the moment the meter and strap are actually waking — on the lazy
-        // 5 s/30 s duty cycle instead of the full first-minute look.
-        static bool wasRiding = false;
-        if (ridingNow && !wasRiding) huntStartMs = 0;
-        wasRiding = ridingNow;
-        if (!wantScan) huntStartMs = 0;
-        else if (!huntStartMs) huntStartMs = millis();
-        uint32_t hunted = huntStartMs ? millis() - huntStartMs : 0;
-        // scanAlways means the user is sitting on a Sensors screen watching the
-        // list fill in — never duty-cycle that.
-        bool lookNow = wantScan && !scanHeld &&
-                       (scanAlways || hunted < 60000 || (hunted / 5000) % 6 == 0);
+        const bool manual = scanAlways.load();
+        const bool held = scanHeld.load();
+        const bool pair = !held && pairRequested.exchange(false);
+        const bool lookNow = discovery.update({
+            scanNow, paired, connected, recording, navigating,
+            ride_recorder::longAutoPaused(), moving, manual, held, pair,
+            sensorsRecent && scanNow - lastActivityMs.load() < 30000
+        });
 
         bool pendingConnect = false;
         for (int k = 0; k < KIND_COUNT; ++k)
@@ -850,13 +876,14 @@ void task(void*) {
             if (sensors[k].connected && sleepWatch[k].silentAfterSleep(now, slept))
                 sensorSleepFallback(static_cast<SensorKind>(k), "no notifications for 15s");
         }
+        serviceSensorSleep(now, slept, ride_recorder::longAutoPaused());
         static uint32_t lastSleepReport = 0;
         if (now - lastSleepReport >= 60000) {
             lastSleepReport = now;
             reportSleep();
         }
         // The expiry sweep and scan pacing still need a clock when in use.
-        const bool active = anyPaired || expiring || wantScan || pendingConnect;
+        const bool active = paired || connected || expiring || manual || pendingConnect;
         events::sensors().wait(pdMS_TO_TICKS(active ? 1000 : 15000));
     }
 }
@@ -872,20 +899,20 @@ void holdScan(bool on) {
 }
 void noteActivity() { lastActivityMs = millis(); events::sensors().post(); }
 bool radioBusy() { return huntingRadio; }
-bool sleepAllowed() { return sensorSleepEnabled.load(); }
+bool sleepAllowed() { return sensorSleepAllowed(); }
 void setSleepAllowed(bool on) {
 #ifdef PM_SENSOR_SLEEP
     // Restart observation windows when manually re-arming after a fallback.
     for (auto& w : sleepWatch) { w.sleepAtConnect = sleepCount(); w.lastMs = millis(); }
-    sensorSleepEnabled = on;
+    sensorSleepMode = on ? SleepArmed : SleepOff;
 #else
-    sensorSleepEnabled = false;
+    sensorSleepMode = SleepOff;
     if (on) diag::log("sensor sleep: unavailable in this build profile");
 #endif
-    diag::log("sensor sleep: %s this boot", sensorSleepEnabled ? "armed" : "OFF");
+    diag::log("sensor sleep: %s this boot", sensorSleepAllowed() ? "armed" : "OFF");
 }
 void reportSleep() {
-    diag::log("sensor sleep: %s; hunt/connect still protected", sensorSleepEnabled ? "armed" : "OFF");
+    diag::log("sensor sleep: %s; hunt/connect still protected", sensorSleepAllowed() ? "armed" : "OFF");
     for (int k = 0; k < KIND_COUNT; ++k) {
         auto& w = sleepWatch[k];
         // Include paired-but-offline sensors, so absence cannot look like a
@@ -980,14 +1007,12 @@ int getCandidates(Candidate* out, int maxOut) {
         out[i].connected = false;
         out[i].paired = false;
         for (int k = 0; k < KIND_COUNT; ++k) {
+            // A FORGET response can precede the asynchronous link teardown.
+            if (!settings::sensorPaired(k, candidates[i].addr)) continue;
+            out[i].paired = true;
             if (sensors[k].connected &&
-                strcasecmp(sensors[k].addr.toString().c_str(),
-                           candidates[i].addr) == 0) {
+                !strcasecmp(sensors[k].addr.toString().c_str(), candidates[i].addr))
                 out[i].connected = true;
-            }
-            if (settings::sensorPaired(k, candidates[i].addr)) {
-                out[i].paired = true;
-            }
         }
         out[i].kindsMask = refineCscMask(out[i].addr, out[i].kindsMask);
         // Prefer the human-readable make once we've connected and read the DIS.
@@ -1066,6 +1091,10 @@ void pairCandidate(const char* addr) {
         // ADDS to the kind's paired set (most recent first) — pairing a
         // trainer's simulated strap must not forget the real one, or the
         // real one never comes back on the road.
+        xSemaphoreTake(candMutex, portMAX_DELAY);
+        snprintf(selected[k].addr, sizeof(selected[k].addr), "%s", addr);
+        selected[k].at = millis();
+        xSemaphoreGive(candMutex);
         settings::addSensorAddr(k, addr);
         // Remember the advertised name now; upgraded to the DIS make on connect.
         if (advName[0]) settings::setSensorName(k, advName);
@@ -1076,12 +1105,16 @@ void pairCandidate(const char* addr) {
         }
         sensors[k].found = false;
     }
+    if (mask) pairRequested = true;
     Serial.printf("[ble] paired %s (mask 0x%x)\n", addr, mask);
 }
 
 void forgetAll() {
     events::PostOnExit notify{events::sensors()};
     for (int k = 0; k < KIND_COUNT; ++k) {
+        xSemaphoreTake(candMutex, portMAX_DELAY);
+        selected[k].addr[0] = 0;
+        xSemaphoreGive(candMutex);
         settings::clearSensorAddrs(k);
         if (sensors[k].connected) sensors[k].client->disconnect();
         sensors[k].found = false;
@@ -1094,6 +1127,9 @@ void forget(const char* addr) {
     if (!addr || !addr[0]) return;
     for (int k = 0; k < KIND_COUNT; ++k) {
         if (!settings::sensorPaired(k, addr)) continue;
+        xSemaphoreTake(candMutex, portMAX_DELAY);
+        if (!strcasecmp(selected[k].addr, addr)) selected[k].addr[0] = 0;
+        xSemaphoreGive(candMutex);
         settings::removeSensorAddr(k, addr);
         if (sensors[k].connected &&
             strcasecmp(sensors[k].addr.toString().c_str(), addr) == 0) {
