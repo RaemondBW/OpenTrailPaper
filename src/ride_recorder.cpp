@@ -56,6 +56,7 @@ uint32_t lastFixMs = 0;
 // re-stamped on every 1 s tick, and which source the log last reported.
 uint32_t lastPhoneFixMs = 0;
 bool phoneSourceLogged = false;
+uint32_t lastMissingPositionLog = 0;
 double distanceM = 0;
 // Wheel-sensor distance baseline: RideState::wheelDistM only ever grows, so
 // each tick's travel is the difference from the last tick's value.
@@ -391,6 +392,7 @@ void resetStats() {
     lastFixMs = 0;
     lastPhoneFixMs = 0;
     phoneSourceLogged = false;
+    lastMissingPositionLog = 0;
     powerSum = powerCount = 0;
     hrSum = hrCount = 0;
     climbedM = 0;
@@ -1309,15 +1311,21 @@ void task(void*) {
         if (phoneMode != phoneSourceLogged) {
             phoneSourceLogged = phoneMode;
             diag::log("rec: position source -> %s", phoneMode
-                          ? "PHONE (own receiver has no fix)" : "device GPS");
+                          ? "PHONE (own receiver has no fix)" : s.gpsFix ? "device GPS" : "no usable fix");
         }
 
-        // No position at all (trainer, indoors, before the first fix) but a
-        // wheel sensor: write positionless records, so the ride still has a
-        // distance and speed trace. Not in phone mode — there the record
-        // waits for the next phone fix, as before, rather than interleaving
-        // position-less points into the track.
-        const bool positionless = !s.gpsFix && !phoneMode && wheelDist;
+        // Preserve the sensor trace while waiting for either GPS. Unknown
+        // coordinates and speed use FIT invalid values. Only the wheel can
+        // add distance here. Never duplicate a still-current phone sample.
+        const bool noPosition = !s.gpsFix && !phoneMode;
+        const bool positionless = noPosition && (wheelDist || s.heartRateBpm != 0xFF ||
+                                   s.powerW != 0xFFFF || s.cadenceRpm != 0xFF);
+        if (noPosition && !wheelDist && (!lastMissingPositionLog || timerS - lastMissingPositionLog >= 60)) {
+            lastMissingPositionLog = timerS;
+            const char* reason = !s.phoneFixValid ? "absent" :
+                millis() - s.phoneFixMs >= kPhoneFixMaxAgeMs ? "stale" : "accuracy";
+            diag::log("rec: no GPS fix, phone=%s sensor_record=%d", reason, positionless);
+        }
 
         float grade = NAN;
         if (s.gpsFix || usePhone || positionless) {
