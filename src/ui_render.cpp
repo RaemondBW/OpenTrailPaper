@@ -9,7 +9,10 @@
 
 #include "config.h"
 #include "ride_state.h"
+#include "speed_source.h"
 #include "workout.h"
+#include "stopwatch.h"
+#include "segment_match.h"
 // Faces at the design system's ACTUAL sizes. The drop's specimens are drawn 1:1
 // with the panel, so its CSS px are device px — and the previously compiled
 // faces were 2.1-2.4x those sizes (Impact_40 rendered a 68 px cap where the
@@ -23,6 +26,14 @@
 //   Impact_V  cell value = drop's impact_64      (cap 46)
 //   Impact_H  hero       = drop's impact_128     (cap 95)
 #include "vfont_faces.h"
+
+// Where this frame's greyed-out cells are, for ui_render_dashboard_toned_rects().
+static EpdRect g_tonedRects[ui_render_kMaxTonedRects];
+static int g_tonedCount = 0;
+
+static void noteToned(const EpdRect& r) {
+    if (g_tonedCount < ui_render_kMaxTonedRects) g_tonedRects[g_tonedCount++] = r;
+}
 
 // Summary footer touch targets (design 1g: two 100+ px tall actions)
 // BUTTON — h 96, three across the content column with a 12 px gutter:
@@ -157,7 +168,7 @@ void drawBolt(int cx, int cy, uint8_t color, uint8_t* fb) {
 
 }  // namespace
 
-void statusBar(const RideState& s, uint8_t* fb, const char* title) {
+void statusBar(const RideState& s, uint8_t* fb) {
     const int W = epd_rotated_display_width();
 
     // Clock from GPS time (local), 24h or 12h per the setting.
@@ -184,31 +195,48 @@ void statusBar(const RideState& s, uint8_t* fb, const char* title) {
     // "GPS" text label is dropped — the dots read as signal strength and the
     // saved width keeps "· PWR" clear of the battery %.
     if (s.phoneConnected) leftX += 15 + 14;   // phone glyph width + gap
-    // With a page title the band is clock | TITLE | battery: the GPS dots are
-    // dropped so the name has the middle to itself. They are ride status, not
-    // something a menu needs.
-    int dotsW = title ? 0 : 4 * 16;
+    int dotsW = 4 * 16;
     int x = leftX;
     int bars = s.gpsFix ? (s.satellites >= 9 ? 4 : s.satellites >= 6 ? 3
                            : s.satellites >= 4 ? 2 : 1)
                         : 0;
-    if (!title)
-        for (int i = 0; i < 4; ++i) {
-            if (i < bars) epd_fill_circle(x + i * 16, 32, 5, 0x00, fb);
-            else epd_draw_circle(x + i * 16, 32, 5, 0x00, fb);
-        }
+    for (int i = 0; i < 4; ++i) {
+        if (i < bars) epd_fill_circle(x + i * 16, 32, 5, 0x00, fb);
+        else epd_draw_circle(x + i * 16, 32, 5, 0x00, fb);
+    }
     x += dotsW;
+    // No usable SD card: nothing is being recorded and maps/routes are off, so
+    // it leads the chips — the rider should see it before setting off, not at
+    // the end of the ride. Rare, so it costs nothing on a normal day.
+    if (s.sdCard != SD_CARD_OK) {
+        const char* label = s.sdCard == SD_CARD_UNREADABLE ? " · SD ERR" : " · NO SD";
+        text(&Arial_L, x, 40, label, fb);
+        x += textWidth(&Arial_L, label);
+    } else if (s.recording && s.cardFull) {
+        // The card filled mid-ride: the timer runs on but nothing more reaches
+        // the ride file. Same place as NO SD, for the same reason.
+        text(&Arial_L, x, 40, " · SD FULL", fb);
+        x += textWidth(&Arial_L, " · SD FULL");
+    }
     // The "· HR" / "· PWR" labels only appear when connected, so they need no
     // extra checkmark — keeping them text-only frees room for the battery %.
     if (s.hrConnected) {
-        if (!title) text(&Arial_L, x, 40, " · HR", fb);
+        text(&Arial_L, x, 40, " · HR", fb);
         x += textWidth(&Arial_L, " · HR");
     }
     if (s.powerConnected) {
-        if (!title) text(&Arial_L, x, 40, " · PWR", fb);
+        text(&Arial_L, x, 40, " · PWR", fb);
         x += textWidth(&Arial_L, " · PWR");
     }
-    if (!title && s.radar.connected && !s.ridePaused) {
+    // The wheel sensor, only while it is what the speed reads from — the
+    // same quiet cue as the map's "PHONE GPS": a speed that is not coming
+    // from GPS says so. Dropped rather than crowding the battery %.
+    if (s.speedSource == speed_source::SENSOR) {
+        if (x + textWidth(&Arial_L, " · SPD") < W - 132)
+            text(&Arial_L, x, 40, " · SPD", fb);
+        x += textWidth(&Arial_L, " · SPD");
+    }
+    if (s.radar.connected && !s.ridePaused) {
         const char* label = s.radar.live ? " · RDR" : " · RDR?";
         if (x + textWidth(&Arial_L, label) < W - 132)
             text(&Arial_L, x, 40, label, fb);
@@ -216,7 +244,7 @@ void statusBar(const RideState& s, uint8_t* fb, const char* title) {
     // Auto-pause: the frozen ride timer is the real signal, but a frozen number
     // needs a caption or it reads as a hang. Same label cluster as HR/PWR.
     if (s.ridePaused) {
-        if (!title) text(&Arial_L, x, 40, " · PAUSED", fb);
+        text(&Arial_L, x, 40, " · PAUSED", fb);
         x += textWidth(&Arial_L, " · PAUSED");
     }
 
@@ -239,19 +267,6 @@ void statusBar(const RideState& s, uint8_t* fb, const char* title) {
     }
 
     epd_fill_rect({0, STATUS_H - 3, W, 3}, 0x00, fb);
-    // Centred title, drawn last. The clusters are short (clock left, battery
-    // right), so a page name fits between them.
-    if (title && title[0]) {
-        // A titled bar suppresses the left cluster's chips, so the pause
-        // moves into the title itself — "MUSIC · PAUSED" — rather than
-        // silently vanishing on these pages.
-        char titled[32];
-        if (s.ridePaused) {
-            snprintf(titled, sizeof(titled), "%s · PAUSED", title);
-            title = titled;
-        }
-        label(epd_rotated_display_width() / 2, 41, title, fb, INK, &Impact_S);
-    }
 }
 
 
@@ -326,9 +341,11 @@ void cell(const EpdRect& r, const char* labelStr, const char* value,
     // on top of it in ink. The dot (25%, 4 px pitch) rather than the scanline —
     // the scanline is dense enough to bury a caption at this size, and the point
     // is to read as inactive, not as damaged.
-    if (stale)
-        fillTone({r.x + RULE, r.y + RULE, r.width - 2 * RULE, r.height - 2 * RULE},
-                 TONE_25, fb);
+    if (stale) {
+        const EpdRect tone = {r.x + RULE, r.y + RULE, r.width - 2 * RULE, r.height - 2 * RULE};
+        fillTone(tone, TONE_25, fb);
+        noteToned(tone);
+    }
     const bool toneValue = false;
 
     const int lx = r.x + CELL_PAD;
@@ -507,6 +524,15 @@ void dashFieldValue(uint8_t field, const RideState& s, char* val, size_t valCap,
             *unit = units::speedLabel(s.useMiles);
             break;
         }
+        case DF_AVG_SPEED: {
+            double avgKmh = s.movingS > 0
+                ? (s.distanceM / 1000.0) / (s.movingS / 3600.0)
+                : 0.0;
+            double v = units::speed(avgKmh, s.useMiles);
+            snprintf(val, valCap, "%.1f", v);
+            *unit = units::speedLabel(s.useMiles);
+            break;
+        }
         case DF_POWER3S:
             if (s.power3sW != 0xFFFF) snprintf(val, valCap, "%u", s.power3sW);
             else snprintf(val, valCap, "--");
@@ -601,15 +627,18 @@ void heroCell(const EpdRect& r, const char* labelStr, const char* value,
     // most authoritative number on the panel looking live. Tone first, content
     // over the top. The zone bar needs no special case: with no power it
     // computes zone 0 and draws seven empty outlines.
-    if (stale)
-        fillTone({r.x + 2, r.y + 2, r.width - 4, r.height - 4}, ui::TONE_25, fb);
+    if (stale) {
+        const EpdRect tone = {r.x + 2, r.y + 2, r.width - 4, r.height - 4};
+        fillTone(tone, ui::TONE_25, fb);
+        noteToned(tone);
+    }
 
     char buf[32];
     snprintf(buf, sizeof(buf), "%s", value);
     // impact_128 holds about three glyphs, so a hero speed keeps its decimal
     // only below 10 — "round numbers until the churn stops".
     if (isSpeed) {
-        double v = units::speed(s.speedKmh, s.useMiles);
+        double v = strtod(value, nullptr);
         snprintf(buf, sizeof(buf), v < 10.0 ? "%.1f" : "%.0f", v);
         unit = "";
     }
@@ -657,7 +686,8 @@ void heroCell(const EpdRect& r, const char* labelStr, const char* value,
 // the number stays put for the whole ride.
 const char* dashSizingHint(uint8_t field) {
     switch (field) {
-        case DF_SPEED:       return "88.8";
+        case DF_SPEED:
+        case DF_AVG_SPEED:   return "88.8";
         case DF_POWER3S:
         case DF_POWER:       return "888";
         case DF_HEART_RATE:
@@ -886,6 +916,7 @@ void ui_render_dashboard(const RideState& s, bool navActive,
     const int H = epd_rotated_display_height();
     char buf[32];
     g_dashToned = false;
+    g_tonedCount = 0;
 
     ui::statusBar(s, fb);
 
@@ -1062,7 +1093,9 @@ void ui_render_dashboard(const RideState& s, bool navActive,
         const Placed& p = placed[i];
         if (p.hero) {
             heroCell(p.r, dashFieldLabel(p.field), p.value, p.unit, s,
-                     isPowerField(p.field), p.field == DF_SPEED, p.stale, fb);
+                     isPowerField(p.field),
+                     p.field == DF_SPEED || p.field == DF_AVG_SPEED,
+                     p.stale, fb);
         } else {
             const int wb = (p.r.width > ui::CONTENT_W * 3 / 4) ? 1 : 0;
             ui::cell(p.r, dashFieldLabel(p.field), p.value, p.unit, fb, p.stale,
@@ -1073,6 +1106,11 @@ void ui_render_dashboard(const RideState& s, bool navActive,
 }
 
 bool ui_render_dashboard_toned() { return g_dashToned; }
+
+int ui_render_dashboard_toned_rects(const EpdRect** rects) {
+    *rects = g_tonedRects;
+    return g_tonedCount;
+}
 
 void ui_render_pairing(uint32_t code, uint8_t* fb) {
     const int W = epd_rotated_display_width();
@@ -1089,7 +1127,7 @@ void ui_render_pairing(uint32_t code, uint8_t* fb) {
              (unsigned long)(code / 1000), (unsigned long)(code % 1000));
     ui::text(&Impact_B, W / 2, card.y + 230, grouped, fb,
              EPD_DRAW_ALIGN_CENTER);
-    ui::text(&Arial_B, W / 2, card.y + 316, "Enter this code on your iPhone",
+    ui::text(&Arial_B, W / 2, card.y + 316, "Enter this code on your phone",
              fb, EPD_DRAW_ALIGN_CENTER, ui::DARK);
 }
 
@@ -1180,8 +1218,7 @@ void fmtClockSec(char* out, size_t cap, int sec) {
 
 void ui_render_media(const RideState& s, const MediaState& m, uint8_t* fb) {
     g_dashToned = false;   // set below when grey art lands on the glass
-    // Untitled bar: the album art says "music" better than a label could,
-    // and the untitled bar keeps the HR/PWR/PAUSED chips.
+    g_tonedCount = 0;
     ui::statusBar(s, fb);
 
     const int W = epd_rotated_display_width();
@@ -1342,6 +1379,16 @@ void ui_render_summary(const RideSummary& r, uint8_t* fb, bool interrupted) {
     ui::text(&Arial_B, x, y + Arial_B.ascender, line, fb, EPD_DRAW_ALIGN_LEFT,
              ui::INK);
 
+    // SAVE still keeps the ride, up to where the card filled: say so before
+    // the rider picks, not after.
+    if (r.cardFull) {
+        y += Arial_B.ascender + 16;
+        fitText(&Arial_B, "SD card full: saved up to when it filled", W - 2 * ui::MARGIN,
+                line, sizeof(line));
+        ui::text(&Arial_B, x, y + Arial_B.ascender, line, fb, EPD_DRAW_ALIGN_LEFT,
+                 ui::INK);
+    }
+
     sheetButton(kSaveButton, "SAVE", true, fb);
     sheetButton(kDiscardButton, "DISCARD", false, fb);
     sheetButton(kResumeButton, interrupted ? "CONTINUE" : "RESUME", false, fb);
@@ -1464,18 +1511,31 @@ void ui_render_menu(const MenuInfo& m, uint8_t* fb) {
                  (unsigned long)(sec % 60),
                  units::distM(m.rideDistanceM, m.useMiles),
                  m.useMiles ? "mi" : "km");
+    } else if (!m.sdOk) {
+        // startRide() refuses without a card; say why the tap does nothing.
+        snprintf(startSub, sizeof(startSub), "no SD card · can't record");
     } else {
-        int n = (m.hr ? 1 : 0) + (m.pwr ? 1 : 0) + (m.cad ? 1 : 0) + (m.radar ? 1 : 0);
+        int n = (m.hr ? 1 : 0) + (m.pwr ? 1 : 0) + (m.cad ? 1 : 0) + (m.radar ? 1 : 0) +
+                (m.spd ? 1 : 0);
         snprintf(startSub, sizeof(startSub), "%s · %d sensor%s connected",
                  m.gpsReady ? "GPS ready" : "waiting for GPS", n,
                  n == 1 ? "" : "s");
     }
-    if (m.radar)
-        snprintf(sensorSub, sizeof(sensorSub), "HR %s · PWR %s · CAD %s · RDR OK",
-                 m.hr ? "OK" : "--", m.pwr ? "OK" : "--", m.cad ? "OK" : "--");
-    else
-        snprintf(sensorSub, sizeof(sensorSub), "HR %s · Power %s · Cadence %s",
-                 m.hr ? "OK" : "--", m.pwr ? "OK" : "--", m.cad ? "OK" : "--");
+    // PAIRED DEVICES: the phone this device belongs to (fixed pairing) and
+    // how many sensors are live. The per-sensor HR/Power/Cadence breakdown no
+    // longer fits beside the phone, and the page itself lists each one.
+    {
+        const int ns = (m.hr ? 1 : 0) + (m.pwr ? 1 : 0) + (m.cad ? 1 : 0) +
+                       (m.radar ? 1 : 0) + (m.spd ? 1 : 0);
+        char phone[48];
+        if (m.phonePaired)
+            snprintf(phone, sizeof(phone), "Phone: %s",
+                     m.phoneName[0] ? m.phoneName : "paired");
+        else
+            snprintf(phone, sizeof(phone), "No phone paired");
+        snprintf(sensorSub, sizeof(sensorSub), "%s · %d sensor%s", phone, ns,
+                 ns == 1 ? "" : "s");
+    }
     if (m.sdOk) snprintf(historySub, sizeof(historySub), "%d ride%s on card",
                          m.rideCount, m.rideCount == 1 ? "" : "s");
     else snprintf(historySub, sizeof(historySub), "no SD card");
@@ -1484,7 +1544,7 @@ void ui_render_menu(const MenuInfo& m, uint8_t* fb) {
     const Row rows[kMenuRowCount] = {
         {m.recording ? "Stop Ride" : "Start Ride", startSub, true},
         {"Navigate", m.routeLine, false},
-        {"Sensors", sensorSub, false},
+        {"Paired Devices", sensorSub, false},
         {"Ride History", historySub, false},
         {"Settings", settingsSub, false},
     };
@@ -1567,7 +1627,8 @@ static void drawTurnArrow(int cx, int cy, const char* instruction, uint8_t fg,
 }
 
 void ui_render_list(const char* title, const ListRow* rows, int count,
-                    const char* footer, uint8_t* fb, bool turnArrows) {
+                    const char* footer, uint8_t* fb, bool turnArrows,
+                    bool paged) {
     const int W = epd_rotated_display_width();
 
     // LIST template: title in the status band, rows on the 24 px margin, one
@@ -1614,9 +1675,58 @@ void ui_render_list(const char* title, const ListRow* rows, int count,
     }
 
     if (footer && footer[0]) {
-        ui::text(&Arial_L, W / 2, kContentBottom, footer, fb,
-                 EPD_DRAW_ALIGN_CENTER, ui::INK);
+        // Paged, the bottom 100 px is the pager; the line sits in the gap
+        // between the last row (kMenuRowTop + 5 rows = 804) and its rule.
+        ui::text(&Arial_L, W / 2, paged ? kPagerTop - 22 : kContentBottom,
+                 footer, fb, EPD_DRAW_ALIGN_CENTER, ui::INK);
     }
+}
+
+namespace {
+// A pager box: the tiles' 2 px border.
+void pagerButton(const EpdRect& r, uint8_t* fb) {
+    for (int e = 0; e < ui::RULE; ++e)
+        epd_draw_rect({r.x + e, r.y + e, r.width - 2 * e, r.height - 2 * e},
+                      ui::INK, fb);
+}
+}  // namespace
+
+void ui_render_pager(int first, int count, int total, const char* action,
+                     uint8_t* fb, bool single, bool rule) {
+    const bool haveAction = action && action[0];
+    const EpdRect& where = haveAction ? kPagerWhere : kPagerWhereWide;
+    const int textY = kPagerY + kPagerH / 2 + epdc_digit_height(&Arial_B) / 2;
+    if (haveAction) {
+        pagerButton(kPagerAction, fb);
+        ui::text(&Arial_B, kPagerAction.x + kPagerAction.width / 2, textY,
+                 action, fb, EPD_DRAW_ALIGN_CENTER);
+    }
+    if (total <= 0) return;
+
+    if (rule) epd_fill_rect({0, kPagerTop, 540, 3}, ui::INK, fb);
+    pagerButton(where, fb);
+    // An arrow that can't go anywhere is not drawn at all — no box, no
+    // triangle — and its column stays blank, so the indicator and the action
+    // button never move. On a list that fits one page neither arrow shows.
+    // (The caller's tap handling already ignores a tap there.)
+    const bool canUp = first > 0;
+    const bool canDown = first + count < total;
+    const int cy = kPagerY + kPagerH / 2;
+    if (canUp) {
+        pagerButton(kPagerUp, fb);
+        const int cx = kPagerUp.x + kPagerUp.width / 2;
+        epd_fill_triangle(cx, cy - 16, cx - 16, cy + 10, cx + 16, cy + 10, ui::INK, fb);
+    }
+    if (canDown) {
+        pagerButton(kPagerDown, fb);
+        const int cx = kPagerDown.x + kPagerDown.width / 2;
+        epd_fill_triangle(cx, cy + 16, cx - 16, cy - 10, cx + 16, cy - 10, ui::INK, fb);
+    }
+    char buf[24];
+    if (single) snprintf(buf, sizeof(buf), "%d / %d", first + 1, total);
+    else snprintf(buf, sizeof(buf), "%d-%d / %d", first + 1, first + count, total);
+    ui::text(&Arial_B, where.x + where.width / 2, textY, buf, fb,
+             EPD_DRAW_ALIGN_CENTER);
 }
 
 // iOS-style pill switch: black filled pill with a white knob on the right
@@ -1628,9 +1738,8 @@ void ui_render_list(const char* title, const ListRow* rows, int count,
 // SWITCH — 120 x 52, border 2, split into two halves; the ACTIVE half is filled
 // and carries its word in reverse. Not a single filled rectangle: the specimen
 // shows position, so "off" is still a legible state rather than an empty box.
-static void settingsToggle(int x, int y, int w, int h, bool on, uint8_t* fb,
-                           const char* onText = "ON",
-                           const char* offText = "OFF") {
+void ui_settings_toggle(int x, int y, int w, int h, bool on, uint8_t* fb,
+                        const char* onText, const char* offText) {
     for (int b = 0; b < ui::RULE; ++b)
         epd_draw_rect({x + b, y + b, w - 2 * b, h - 2 * b}, ui::INK, fb);
     const int half = w / 2;
@@ -1711,7 +1820,7 @@ void ui_render_settings(const SettingsInfo& si, uint8_t* fb) {
             // A switch reading ON/OFF beside "UNITS" says nothing — on what?
             // The two positions ARE the choice, so they carry the unit names.
             const bool isUnits = (i == kSettingsUnitsRow);
-            settingsToggle(settingsToggleX(i), midY - kSettingsToggleH / 2,
+            ui_settings_toggle(settingsToggleX(i), midY - kSettingsToggleH / 2,
                            settingsToggleW(i), kSettingsToggleH, rows[i].on, fb,
                            isUnits ? "MILES" : "ON", isUnits ? "KM" : "OFF");
         } else {
@@ -1845,18 +1954,24 @@ static void sheetShell(uint8_t* fb, bool scrim = true) {
     const int W = epd_rotated_display_width();
     const int H = epd_rotated_display_height();
     const int y = H - 520;
-    // Scrim the BODY only. Toning the status band as well made the clock and
-    // battery unreadable behind the checker — that row is chrome the rider
-    // still needs while a modal is up.
-    if (scrim)
-        fillTone({0, ui::STATUS_H, W, y - ui::STATUS_H}, ui::TONE_50, fb);
+    // Scrim EVERYTHING above the sheet, status band included. This used to
+    // start at STATUS_H to keep the clock and battery readable, which left the
+    // band crisp over a toned screen — on the power dialog (and the POWERING
+    // OFF band that shutdownDevice() paints straight over it) the device looked
+    // half still-on. The end-of-ride summary already tones from y = 0; all the
+    // sheets now read as the same object. The sheet's own words sit on the
+    // white panel below, so nothing the modal says is under the checker.
+    if (scrim) fillTone({0, 0, W, y}, ui::TONE_50, fb);
     epd_fill_rect({0, y, W, H - y}, ui::PAPER, fb);
     epd_fill_rect({0, y, W, 6}, ui::INK, fb);
 }
 
 // Title + hero line + one detail line, at the summary's sizes exactly.
-static void sheetHead(const char* label, const char* hero, const char* detail,
-                      uint8_t* fb) {
+// Returns the baseline of the detail line (or where it would be), so a caller
+// can add a line under it: the hero steps down a size for long text, which
+// moves everything below it.
+static int sheetHead(const char* label, const char* hero, const char* detail,
+                     uint8_t* fb) {
     const int W = epd_rotated_display_width();
     const int H = epd_rotated_display_height();
     const int x = ui::MARGIN;
@@ -1903,6 +2018,7 @@ static void sheetHead(const char* label, const char* hero, const char* detail,
         ui::text(&Arial_B, x, y + Arial_B.ascender, line, fb,
                  EPD_DRAW_ALIGN_LEFT, ui::INK);
     }
+    return y + Arial_B.ascender;
 }
 
 void ui_render_power_sheet(bool recording, uint8_t* fb) {
@@ -1912,6 +2028,40 @@ void ui_render_power_sheet(bool recording, uint8_t* fb) {
                         : "The device sleeps until you press the button.",
               fb);
     sheetButton(kPowerShutdown, "SHUT DOWN", true, fb);
+    sheetButton(kPowerCancel, "CANCEL", false, fb);
+}
+
+// Same sheet, same two button rows, for the fixed-pairing unpair. Destructive
+// action on the primary (filled) button, exactly where SHUT DOWN sits, so the
+// confirm step reads as the one the rider already knows.
+void ui_render_unpair_sheet(bool paired, const char* name, int count, uint8_t* fb) {
+    sheetShell(fb);
+    if (!paired) {
+        sheetHead("PHONE", "NOT PAIRED",
+                  "Open the OpenTrailPaper app to pair a phone.", fb);
+        sheetButton(kPowerCancel, "CLOSE", false, fb);
+        return;
+    }
+    char detail[72];
+    const char* who = name && name[0] ? name : "The paired phone";
+    if (count > 1)
+        snprintf(detail, sizeof(detail), "%s + %d more will be forgotten.",
+                 who, count - 1);
+    else
+        snprintf(detail, sizeof(detail), "%s will be forgotten.", who);
+    const int detailBase = sheetHead("PHONE", "UNPAIR PHONE?", detail, fb);
+    // A second line straight under sheetHead's detail line, same face: what
+    // happens next. Placed from the detail's real baseline — a fixed offset
+    // assumed the smaller hero face, and "UNPAIR PHONE?" fits the big one, so
+    // this line landed on top of the phone's name.
+    const int W = epd_rotated_display_width();
+    char next[72];
+    fitText(&Arial_B, "It disconnects now; the next phone can pair.",
+            W - 2 * ui::MARGIN, next, sizeof(next));
+    ui::text(&Arial_B, ui::MARGIN,
+             detailBase + (Arial_B.ascender - Arial_B.descender) + 6, next, fb,
+             EPD_DRAW_ALIGN_LEFT, ui::INK);
+    sheetButton(kPowerShutdown, "UNPAIR", true, fb);
     sheetButton(kPowerCancel, "CANCEL", false, fb);
 }
 
@@ -2247,6 +2397,65 @@ void ui_render_pause_banner(uint8_t* fb) {
              EPD_DRAW_ALIGN_LEFT, 0xFF);
 }
 
+void ui_render_mesh_notice(const char* from, const char* channel,
+                           const char* text, uint8_t* fb) {
+    // The band the rider already reads as "the device is telling you
+    // something" (turn, pause). Static while it is up, so it costs one paint
+    // arriving and one leaving.
+    const int W = epd_rotated_display_width();
+    const int top = ui::STATUS_H;
+    epd_fill_rect({0, top, W, 138}, 0x00, fb);
+
+    // Speech bubble: a rounded body and a tail, white on the band.
+    const int bx = 36, by = top + 40, bw = 48, bh = 34, r = 8;
+    epd_fill_rect({bx + r, by, bw - 2 * r, bh}, 0xFF, fb);
+    epd_fill_rect({bx, by + r, bw, bh - 2 * r}, 0xFF, fb);
+    epd_fill_circle(bx + r, by + r, r, 0xFF, fb);
+    epd_fill_circle(bx + bw - r - 1, by + r, r, 0xFF, fb);
+    epd_fill_circle(bx + r, by + bh - r - 1, r, 0xFF, fb);
+    epd_fill_circle(bx + bw - r - 1, by + bh - r - 1, r, 0xFF, fb);
+    epd_fill_triangle(bx + 10, by + bh - 1, bx + 24, by + bh - 1, bx + 8,
+                      by + bh + 14, 0xFF, fb);
+
+    const int textX = 104;
+    const int textW = W - textX - ui::MARGIN;
+
+    char head[80], fromU[40], chanU[16], line[96];
+    upperCopy(fromU, sizeof(fromU), from);
+    upperCopy(chanU, sizeof(chanU), channel);
+    snprintf(head, sizeof(head), "%s · %s", fromU, chanU);
+    fitText(&Arial_L, head, textW, line, sizeof(line));
+    ui::text(&Arial_L, textX, top + 34, line, fb, EPD_DRAW_ALIGN_LEFT, 0xFF);
+
+    // The message: first line breaks at the last space that fits, the rest
+    // is fitted (with an ellipsis) onto the second.
+    char l1[96] = "", l2[96] = "";
+    const size_t n = strlen(text);
+    if (ui::textWidth(&Arial_B, text) <= textW) {
+        snprintf(l1, sizeof(l1), "%s", text);
+    } else {
+        size_t cut = 0, fit = 0;
+        for (size_t i = 0; i < n && i + 1 < sizeof(l1); ++i) {
+            char probe[96];
+            memcpy(probe, text, i + 1);
+            probe[i + 1] = 0;
+            if (ui::textWidth(&Arial_B, probe) > textW) break;
+            fit = i + 1;
+            if (text[i] == ' ') cut = i;
+        }
+        if (!cut) cut = fit;                       // one long word: hard break
+        // Never split a UTF-8 sequence across the two lines.
+        while (cut > 0 && ((uint8_t)text[cut] & 0xC0) == 0x80) cut--;
+        snprintf(l1, sizeof(l1), "%.*s", (int)cut, text);
+        const char* rest = text + cut;
+        while (*rest == ' ') rest++;
+        fitText(&Arial_B, rest, textW, l2, sizeof(l2));
+    }
+    ui::text(&Arial_B, textX, top + 80, l1, fb, EPD_DRAW_ALIGN_LEFT, 0xFF);
+    if (l2[0])
+        ui::text(&Arial_B, textX, top + 120, l2, fb, EPD_DRAW_ALIGN_LEFT, 0xFF);
+}
+
 // --- Workout page ------------------------------------------------------------
 // The Zwift-style trainer view, in e-paper terms: the current 3 s power huge,
 // the target under it, a full-width ADD/EASE banner that flips to inverse video
@@ -2258,14 +2467,11 @@ void ui_render_pause_banner(uint8_t* fb) {
 // Design "Workout View" frames: the prev/next BLOCK strips are themselves the
 // navigation (tap the block you want and it starts), and the footer holds
 // only pause and the full-session list. The list screen pages eight 88 px
-// rows at a time with its own footer controls.
+// rows at a time with the shared pager footer (ui_render_pager).
 const EpdRect kWorkoutRedo = {24, 754, 240, 104};        // <- redo prev block
 const EpdRect kWorkoutStartNext = {276, 754, 240, 104};  // start next block ->
 const EpdRect kWorkoutPause = {24, 868, 240, 80};
 const EpdRect kWorkoutAll = {276, 868, 240, 80};
-const EpdRect kWorkoutPageUp = {24, 868, 80, 80};
-const EpdRect kWorkoutPageDown = {116, 868, 80, 80};
-const EpdRect kWorkoutClose = {368, 868, 148, 80};
 // The list's row band: rows are 88 px starting here (see workoutListRow).
 const int kWorkoutRowTop = 143, kWorkoutRowH = 88, kWorkoutRowsPerPage = 8;
 
@@ -2449,9 +2655,16 @@ void ui_render_workout(const RideState& s, const WorkoutView& v, uint8_t* fb) {
     epd_draw_rect({kWorkoutRedo.x + 1, kWorkoutRedo.y + 1,
                    kWorkoutRedo.width - 2, kWorkoutRedo.height - 2}, ui::INK,
                   fb);
-    hatchRect({kWorkoutRedo.x + 2, kWorkoutRedo.y + 2, kWorkoutRedo.width - 4,
-               kWorkoutRedo.height - 4}, fb);
-    {
+    if (workoutViewReady(v)) {
+        // Loaded, not started: there is nothing to redo yet, so the left
+        // strip is the way back to the picker (it unloads this workout).
+        ui::text(&Arial_L, 38, 780, "< BACK", fb, EPD_DRAW_ALIGN_LEFT);
+        ui::text(&Arial_B, 38, 812, "ALL WORKOUTS", fb, EPD_DRAW_ALIGN_LEFT);
+        ui::text(&Arial_L, 38, 846, "PICK ANOTHER", fb, EPD_DRAW_ALIGN_LEFT,
+                 ui::DARK);
+    } else {
+        hatchRect({kWorkoutRedo.x + 2, kWorkoutRedo.y + 2,
+                   kWorkoutRedo.width - 4, kWorkoutRedo.height - 4}, fb);
         // White chips under the hatched button's text keep it readable.
         auto chip = [&](const EpdFont* f, int x, int y, const char* t) {
             epd_fill_rect({x - 2, y - f->ascender - 2,
@@ -2559,31 +2772,1121 @@ void ui_render_workout_list(const RideState& s, const WorkoutView& v, int page,
         ui::text(&Impact_T, 516, top + 58, buf, fb, EPD_DRAW_ALIGN_RIGHT);
     }
 
-    epd_fill_rect({0, 857, 540, 3}, ui::INK, fb);
-    for (int e = 0; e < 3; ++e) {
-        epd_draw_rect({kWorkoutPageUp.x + e, kWorkoutPageUp.y + e,
-                       kWorkoutPageUp.width - 2 * e,
-                       kWorkoutPageUp.height - 2 * e}, ui::INK, fb);
-        epd_draw_rect({kWorkoutPageDown.x + e, kWorkoutPageDown.y + e,
-                       kWorkoutPageDown.width - 2 * e,
-                       kWorkoutPageDown.height - 2 * e}, ui::INK, fb);
-        epd_draw_rect({208 + e, 868 + e, 148 - 2 * e, 80 - 2 * e}, ui::INK, fb);
-        epd_draw_rect({kWorkoutClose.x + e, kWorkoutClose.y + e,
-                       kWorkoutClose.width - 2 * e,
-                       kWorkoutClose.height - 2 * e}, ui::INK, fb);
-    }
-    {
-        int cx = kWorkoutPageUp.x + kWorkoutPageUp.width / 2, cy = 908;
-        epd_fill_triangle(cx, cy - 16, cx - 16, cy + 10, cx + 16, cy + 10,
-                          ui::INK, fb);
-        cx = kWorkoutPageDown.x + kWorkoutPageDown.width / 2;
-        epd_fill_triangle(cx, cy + 16, cx - 16, cy - 10, cx + 16, cy - 10,
-                          ui::INK, fb);
-    }
     int last = first + kWorkoutRowsPerPage;
     if (last > v.segCount) last = v.segCount;
-    snprintf(buf, sizeof(buf), "%d-%d / %d", first + 1, last, v.segCount);
-    ui::text(&Arial_B, 208 + 74, 914, buf, fb, EPD_DRAW_ALIGN_CENTER);
-    ui::text(&Arial_B, kWorkoutClose.x + kWorkoutClose.width / 2, 914,
-             "CLOSE", fb, EPD_DRAW_ALIGN_CENTER);
+    // The rows end on their own rule; a second one under it would double up.
+    ui_render_pager(first, last - first, v.segCount, "CLOSE", fb, false, false);
+}
+
+namespace {
+
+// Session length for the picker: m:ss under an hour, h:mm:ss over.
+void workoutFmtLong(char* out, size_t cap, uint32_t sec) {
+    if (sec >= 3600)
+        snprintf(out, cap, "%lu:%02lu:%02lu", (unsigned long)(sec / 3600),
+                 (unsigned long)(sec / 60 % 60), (unsigned long)(sec % 60));
+    else
+        workoutFmt(out, cap, sec);
+}
+
+}  // namespace
+
+void ui_render_workout_picker(const RideState& s, const WorkoutPickPage& p,
+                              uint8_t* fb) {
+    ui::statusBar(s, fb);
+    char buf[64];
+
+    // Nothing to list: one centred message, and REFRESH unless the card is
+    // being read right now.
+    const char* head = nullptr;
+    const char* l1 = nullptr;
+    const char* l2 = nullptr;
+    if (p.state == WLIST_SCANNING) {
+        head = "READING THE CARD";
+        l1 = "Looking for workouts in /workouts";
+    } else if (p.state == WLIST_NO_CARD) {
+        head = "NO SD CARD";
+        l1 = "Insert a card to pick a workout,";
+        l2 = "or unplug the computer using it.";
+    } else if (p.total == 0) {
+        head = "NO WORKOUTS ON THE CARD";
+        l1 = "Add them from the app.";
+        l2 = "(.erg / .mrc files in /workouts)";
+    }
+    if (head) {
+        ui::text(&Impact_T, 270, 400, head, fb, EPD_DRAW_ALIGN_CENTER);
+        if (l1)
+            ui::text(&Arial_B, 270, 456, l1, fb, EPD_DRAW_ALIGN_CENTER,
+                     ui::DARK);
+        if (l2)
+            ui::text(&Arial_B, 270, 492, l2, fb, EPD_DRAW_ALIGN_CENTER,
+                     ui::DARK);
+        if (p.state != WLIST_SCANNING) ui_render_pager(0, 0, 0, "REFRESH", fb);
+        return;
+    }
+
+    // --- Header: what this is, how many, and a failed load if any. -------
+    if (p.error[0]) {
+        char fit[64];
+        snprintf(buf, sizeof(buf), "Couldn't load %s", p.error);
+        truncToWidth(&Arial_L, buf, 492, fit, sizeof(fit));
+        ui::text(&Arial_L, 24, 92, fit, fb, EPD_DRAW_ALIGN_LEFT);
+    } else {
+        ui::text(&Arial_L, 24, 92, "TAP A WORKOUT TO LOAD IT", fb,
+                 EPD_DRAW_ALIGN_LEFT);
+    }
+    snprintf(buf, sizeof(buf), "%d WORKOUT%s", p.total,
+             p.total == 1 ? "" : "S");
+    ui::text(&Impact_T, 24, 134, buf, fb, EPD_DRAW_ALIGN_LEFT);
+    epd_fill_rect({0, 140, 540, 3}, ui::INK, fb);
+
+    // --- Rows: title over an intensity sparkline; length and blocks right.
+    for (int r = 0; r < p.count && r < kWorkoutRowsPerPage; ++r) {
+        const WorkoutFileInfo& e = p.rows[r];
+        const int top = kWorkoutRowTop + r * kWorkoutRowH;
+        // The row a tap is loading reads reversed until the page flips.
+        const bool loading = p.loading[0] && !strcmp(p.loading, e.file);
+        const uint8_t fg = loading ? 0xFF : ui::INK;
+        if (loading)
+            epd_fill_rect({0, top, 540, kWorkoutRowH - 1}, ui::INK, fb);
+        epd_fill_rect({0, top + kWorkoutRowH - 1, 540, 1}, ui::INK, fb);
+
+        char fit[48];
+        truncToWidth(&Arial_B, e.title, 340, fit, sizeof(fit));
+        ui::text(&Arial_B, 24, top + 34, fit, fb, EPD_DRAW_ALIGN_LEFT, fg);
+
+        if (loading) {
+            ui::text(&Arial_L, 24, top + 70, "LOADING...", fb,
+                     EPD_DRAW_ALIGN_LEFT, fg);
+        } else if (!e.ok) {
+            ui::text(&Arial_L, 24, top + 70, "CAN'T READ THIS FILE", fb,
+                     EPD_DRAW_ALIGN_LEFT, ui::DARK);
+        } else {
+            // 48 bars of 6 px. Height is the target against the session's
+            // own peak, so a recovery spin and a VO2 set both fill the
+            // strip: the SHAPE is what tells them apart.
+            const int sx = 24, sbase = top + 76, sh = 28;
+            for (int i = 0; i < WORKOUT_SPARK_N; ++i) {
+                int h = 2 + (int)e.spark[i] * (sh - 2) / 255;
+                epd_fill_rect({sx + i * 6, sbase - h, 5, h}, ui::INK, fb);
+            }
+        }
+        if (e.ok) {
+            workoutFmtLong(buf, sizeof(buf), e.totalSec);
+            ui::text(&Impact_T, 516, top + 52, buf, fb, EPD_DRAW_ALIGN_RIGHT,
+                     fg);
+            snprintf(buf, sizeof(buf), "%u BLOCK%s", e.segCount,
+                     e.segCount == 1 ? "" : "S");
+            ui::text(&Arial_L, 516, top + 76, buf, fb, EPD_DRAW_ALIGN_RIGHT,
+                     loading ? fg : ui::DARK);
+        }
+    }
+
+    // --- Footer: page up / down, where we are, REFRESH. ------------------
+    // The rows end on their own rule; a second one under it would double up.
+    ui_render_pager(p.first, p.count, p.total, "REFRESH", fb, false, false);
+}
+
+// ---------------------------------------------------------------------------
+// STOPWATCH page — the rider's own clock (stopwatch.h), with laps and their
+// average speed and power.
+//
+// Two layouts. Before the first LAP the page is the time, as big as the panel
+// allows, with the run's averages under it. Once there are laps, the total
+// moves up (smaller), the lap in progress and its live averages sit under it,
+// and the completed laps list below, newest first: split, avg speed, avg
+// power.
+//
+// Refresh cost is the point of both: at 1 Hz only the running numbers change,
+// so the driver's delta engine repaints those bands and nothing else. The lap
+// list changes only when a lap is added — its splits carry tenths because
+// they are frozen — and the buttons only when the state does.
+// ---------------------------------------------------------------------------
+
+// Three fixed buttons, left to right: START/PAUSE, RESET, LAP. Each keeps its
+// place whatever the state — a gloved thumb learns positions, not labels — and
+// one that can't act right now is drawn disabled rather than relabelled.
+// START/PAUSE gets the wide target (it is the one hit most); RESET and LAP
+// are 132 x 156, still well past TOUCH_MIN. 204 + 12 + 132 + 12 + 132 = 492,
+// the content column, inside kContentBottom.
+const EpdRect kStopwatchToggle = {24, 780, 204, 156};
+const EpdRect kStopwatchReset = {240, 780, 132, 156};
+const EpdRect kStopwatchLap = {384, 780, 132, 156};
+
+namespace {
+
+// Largest first. Impact_128 (219 px digits) leads: on a page that is nothing
+// but the time, "00:00" can take the whole content column.
+const EpdFont* const kStopwatchLadder[] = {&Impact_128, &Impact_XL, &Impact_C,
+                                           &Impact_H,   &Impact_B,  &Impact_V};
+
+// Lap list geometry: a caption row, then fixed rows down to the footer rule.
+constexpr int kSwListTop = 344;      // rule under the lap in progress
+constexpr int kSwRowTop = 384;       // first lap row
+constexpr int kSwRowH = 52;
+constexpr int kSwRows = 7;           // 384 + 7 * 52 = 748, above the rule at 756
+// Value columns (SPLIT, then the metrics) share the width after the lap
+// number evenly, right edges `step` apart ending on the content edge — so
+// fewer metrics means roomier columns, never a gap. TOTAL (cumulative) is not
+// a column: the total is at the top of the page.
+constexpr int kSwColsLeft = 72;
+constexpr int kSwRight = ui::CONTENT_X + ui::CONTENT_W;
+// The LAP AVERAGE row's values start after its caption.
+constexpr int kSwAvgLeft = 160;
+
+// The optional metrics, in column order. Speed is always shown (it has its
+// own "--"); cadence and power only when Stopwatch::showCadence/showPower.
+enum SwMetric : uint8_t { SW_SPEED, SW_CADENCE, SW_POWER };
+struct SwMetrics {
+    SwMetric m[3];
+    int n = 0;
+};
+SwMetrics swMetrics(const Stopwatch& sw) {
+    SwMetrics out;
+    out.m[out.n++] = SW_SPEED;
+    if (sw.showCadence()) out.m[out.n++] = SW_CADENCE;
+    if (sw.showPower()) out.m[out.n++] = SW_POWER;
+    return out;
+}
+
+// Lap row digits: the largest face whose widest split fits its column, down
+// from 38 px (the row is 52). Five columns shrink it only as far as needed.
+#ifdef VFONT
+const EpdFont* swRowFace(int i) {
+    static const int px[] = {38, 34, 30, 26, 22};
+    return i < 5 ? vf_face_digit(VF_VALUES, px[i]) : nullptr;
+}
+#else
+const EpdFont* swRowFace(int i) {
+    return i == 0 ? &Impact_T : i == 1 ? &Impact_S : nullptr;
+}
+#endif
+
+void stopwatchButton(const EpdRect& r, const char* text, bool primary,
+                     bool enabled, uint8_t* fb) {
+    if (primary) {
+        epd_fill_rect(r, ui::INK, fb);
+    } else {
+        // Secondary: the pager's 3 px outline. Disabled keeps a single rule
+        // so the target is still visibly there, just not asking for a tap.
+        for (int e = 0; e < (enabled ? 3 : 1); ++e)
+            epd_draw_rect({r.x + e, r.y + e, r.width - 2 * e, r.height - 2 * e},
+                          ui::INK, fb);
+    }
+    ui::text(&Impact_T, r.x + r.width / 2,
+             r.y + r.height / 2 + epdc_digit_height(&Impact_T) / 2, text, fb,
+             EPD_DRAW_ALIGN_CENTER,
+             primary ? ui::PAPER : enabled ? ui::INK : ui::LIGHT);
+}
+
+// Running time: MM:SS under the hour (fixed width), H:MM:SS over.
+void swFmt(char* out, size_t cap, uint32_t ms) {
+    const uint32_t sec = ms / 1000;
+    if (sec >= 3600)
+        snprintf(out, cap, "%lu:%02lu:%02lu", (unsigned long)(sec / 3600),
+                 (unsigned long)(sec / 60 % 60), (unsigned long)(sec % 60));
+    else
+        snprintf(out, cap, "%02lu:%02lu", (unsigned long)(sec / 60),
+                 (unsigned long)(sec % 60));
+}
+
+// A frozen lap time: tenths under the hour (it never ticks, so they cost
+// nothing), H:MM:SS over.
+void swFmtLap(char* out, size_t cap, uint32_t ms) {
+    const uint32_t sec = ms / 1000;
+    if (sec >= 3600)
+        snprintf(out, cap, "%lu:%02lu:%02lu", (unsigned long)(sec / 3600),
+                 (unsigned long)(sec / 60 % 60), (unsigned long)(sec % 60));
+    else
+        snprintf(out, cap, "%lu:%02lu.%lu", (unsigned long)(sec / 60),
+                 (unsigned long)(sec % 60), (unsigned long)(ms % 1000 / 100));
+}
+
+// Average speed in the rider's units, one decimal; "--" with no source.
+void swFmtSpeed(char* out, size_t cap, float kmh, bool miles) {
+    if (kmh < 0) snprintf(out, cap, "--");
+    else snprintf(out, cap, "%.1f", units::speed(kmh, miles));
+}
+// Power (W) or cadence (rpm): an integer, "--" with no data.
+void swFmtInt(char* out, size_t cap, int v) {
+    if (v < 0) snprintf(out, cap, "--");
+    else snprintf(out, cap, "%d", v);
+}
+
+// One metric's value for the lap in progress (lap < 0) or completed lap i.
+void swMetricValue(const Stopwatch& sw, SwMetric m, int lap, bool miles,
+                   char* out, size_t cap) {
+    switch (m) {
+        case SW_SPEED:
+            swFmtSpeed(out, cap,
+                       lap < 0 ? sw.currentAvgSpeedKmh() : sw.lapAvgSpeedKmh(lap),
+                       miles);
+            break;
+        case SW_CADENCE:
+            swFmtInt(out, cap, lap < 0 ? sw.currentAvgCadenceRpm()
+                                       : sw.lapAvgCadenceRpm(lap));
+            break;
+        case SW_POWER:
+            swFmtInt(out, cap, lap < 0 ? sw.currentAvgPowerW()
+                                       : sw.lapAvgPowerW(lap));
+            break;
+    }
+}
+const char* swMetricUnit(SwMetric m, bool miles) {
+    return m == SW_SPEED ? units::speedLabel(miles) : m == SW_CADENCE ? "RPM"
+                                                                      : "W";
+}
+
+// Largest ladder face that fits `hint` in `availW` and stays within `maxH`.
+// Sized against the WIDEST string of the current form, not the string
+// itself, so the numerals never change size as they tick — only once, on the
+// hour, when the hours column appears.
+const EpdFont* swFace(uint32_t ms, int maxH, int availW = ui::CONTENT_W) {
+    const uint32_t sec = ms / 1000;
+    const char* hint = sec >= 36000 ? "00:00:00" : sec >= 3600 ? "0:00:00"
+                                                               : "00:00";
+    const int n = sizeof(kStopwatchLadder) / sizeof(kStopwatchLadder[0]);
+    for (int i = 0; i < n; ++i)
+        if (epdc_digit_height(kStopwatchLadder[i]) <= maxH &&
+            ui::textWidth(kStopwatchLadder[i], hint) <= availW)
+            return kStopwatchLadder[i];
+    return kStopwatchLadder[n - 1];
+}
+
+// "31.4 KM/H" / "248 W": the value in Impact_T right-aligned at `right`
+// minus the unit's width, the unit in the label face after it, so a column
+// of them lines up on the digits.
+void swValueUnit(const char* value, const char* unit, int right, int base,
+                 uint8_t* fb) {
+    const int uw = ui::textWidth(&Arial_L, unit);
+    ui::text(&Impact_T, right - uw - 6, base, value, fb, EPD_DRAW_ALIGN_RIGHT);
+    ui::text(&Arial_L, right, base, unit, fb, EPD_DRAW_ALIGN_RIGHT, ui::DARK);
+}
+
+// A row of metric averages (value + unit each) across [left, right]: evenly
+// spaced, each pair centred in its share.
+void swAverages(const Stopwatch& sw, const SwMetrics& ms, bool miles, int left,
+                int right, int base, uint8_t* fb) {
+    const int share = (right - left) / ms.n;
+    for (int i = 0; i < ms.n; ++i) {
+        char v[16];
+        swMetricValue(sw, ms.m[i], -1, miles, v, sizeof(v));
+        const char* unit = swMetricUnit(ms.m[i], miles);
+        const int w = ui::textWidth(&Impact_T, v) + 6 +
+                      ui::textWidth(&Arial_L, unit);
+        const int cx = left + share * i + share / 2;
+        swValueUnit(v, unit, cx + w / 2, base, fb);
+    }
+}
+
+}  // namespace
+
+void ui_render_stopwatch(const RideState& s, const Stopwatch& sw, uint32_t now,
+                         uint8_t* fb) {
+    g_dashToned = false;
+    g_tonedCount = 0;
+    ui::statusBar(s, fb);
+
+    const int W = epd_rotated_display_width();
+    const uint32_t elapsed = sw.elapsedMs(now);
+    const int footerRule = kStopwatchToggle.y - 24;
+    // Which metrics this frame carries. It is derived from sensor presence
+    // and lap data, so it only changes when a sensor appears or drops out or
+    // on LAP/RESET — never tick to tick.
+    const SwMetrics ms = swMetrics(sw);
+    char t[16];
+    swFmt(t, sizeof(t), elapsed);
+
+    if (sw.lapCount == 0) {
+        // --- No laps: the time alone, centred in the body. ----------------
+        const EpdFont* f = swFace(elapsed, 1000);
+        const int mid = (ui::STATUS_H + footerRule) / 2 - 50;
+        const int dh = epdc_digit_height(f);
+        ui::text(f, W / 2, mid + dh / 2, t, fb, EPD_DRAW_ALIGN_CENTER);
+        // What the clock is doing, in words: a paused time and a running
+        // one look identical between two refreshes.
+        const char* state = sw.running ? "RUNNING"
+                            : elapsed == 0 ? "READY"
+                                           : "PAUSED";
+        ui::label(W / 2, mid + dh / 2 + 70, state, fb, ui::INK, &Arial_B);
+        // The run's averages so far (the lap in progress IS the run).
+        if (elapsed > 0) {
+            const int base = mid + dh / 2 + 150;
+            ui::label(W / 2, base - 52, "AVERAGE", fb, ui::DARK, &Arial_L);
+            // Narrower for one or two metrics so they sit together under
+            // the clock rather than at the panel's edges.
+            const int span = ms.n == 1 ? 200 : ms.n == 2 ? 340 : ui::CONTENT_W;
+            swAverages(sw, ms, s.useMiles, W / 2 - span / 2, W / 2 + span / 2,
+                       base, fb);
+        }
+    } else {
+        // --- Total, smaller, at the top: the same shape as the lap row
+        // below it (label pair on the left, digits flush right on the same
+        // edge), so the two read as a matched pair. The digits get the
+        // column minus the label's 140 px, which H:MM:SS still fits.
+        const int right = ui::CONTENT_X + ui::CONTENT_W;
+        const EpdFont* f = swFace(elapsed, 95, ui::CONTENT_W - 140);
+        const int totalBase = ui::STATUS_H + 24 + epdc_digit_height(f);
+        ui::text(&Arial_B, ui::CONTENT_X, totalBase - 30, "TOTAL", fb,
+                 EPD_DRAW_ALIGN_LEFT);
+        ui::text(&Arial_L, ui::CONTENT_X, totalBase,
+                 sw.running ? "RUNNING" : "PAUSED", fb, EPD_DRAW_ALIGN_LEFT,
+                 ui::DARK);
+        ui::text(f, right, totalBase, t, fb, EPD_DRAW_ALIGN_RIGHT);
+
+        // --- The lap in progress: number, state, time, live averages. -------
+        char buf[24];
+        const int lapBase = 284, avgBase = 328;
+        snprintf(buf, sizeof(buf), "LAP %d", sw.lapCount + 1);
+        ui::text(&Arial_B, ui::CONTENT_X, lapBase - 30, buf, fb,
+                 EPD_DRAW_ALIGN_LEFT);
+        ui::text(&Arial_L, ui::CONTENT_X, lapBase,
+                 sw.running ? "IN PROGRESS" : "PAUSED", fb,
+                 EPD_DRAW_ALIGN_LEFT, ui::DARK);
+        swFmt(buf, sizeof(buf), sw.currentLapMs(now));
+        ui::text(&Impact_B, ui::CONTENT_X + ui::CONTENT_W, lapBase, buf, fb,
+                 EPD_DRAW_ALIGN_RIGHT);
+        ui::text(&Arial_L, ui::CONTENT_X, avgBase, "LAP AVERAGE", fb,
+                 EPD_DRAW_ALIGN_LEFT, ui::DARK);
+        swAverages(sw, ms, s.useMiles, kSwAvgLeft, kSwRight, avgBase, fb);
+        epd_fill_rect({0, kSwListTop, W, ui::RULE}, ui::INK, fb);
+
+        // --- Completed laps, newest first. ----------------------------------
+        // Column geometry from the metric count; the face from the widest
+        // split this list can show (an hour-long lap needs H:MM:SS).
+        const int cols = 1 + ms.n;
+        const int step = (kSwRight - kSwColsLeft) / cols;
+        auto colRight = [&](int c) {
+            return c == cols - 1 ? kSwRight : kSwColsLeft + step * (c + 1);
+        };
+        bool hourLap = false;
+        for (int r = 0; r < kSwRows && sw.lapCount - 1 - r >= 0; ++r)
+            if (sw.lapSplitMs(sw.lapCount - 1 - r) >= 3600000u) hourLap = true;
+        const char* splitHint = hourLap ? "0:00:00" : "00:00.0";
+        const EpdFont* rf = &Impact_T;
+        for (int k = 0; const EpdFont* f = swRowFace(k); ++k) {
+            rf = f;
+            if (ui::textWidth(f, splitHint) <= step - 10) break;
+        }
+        const int rowDh = epdc_digit_height(rf);
+
+        const int capBase = kSwRowTop - 12;
+        ui::text(&Arial_L, ui::CONTENT_X, capBase, "LAP", fb,
+                 EPD_DRAW_ALIGN_LEFT, ui::DARK);
+        ui::text(&Arial_L, colRight(0), capBase, "SPLIT", fb,
+                 EPD_DRAW_ALIGN_RIGHT, ui::DARK);
+        for (int c = 0; c < ms.n; ++c)
+            ui::text(&Arial_L, colRight(c + 1), capBase,
+                     ms.m[c] == SW_POWER ? "WATTS"
+                                         : swMetricUnit(ms.m[c], s.useMiles),
+                     fb, EPD_DRAW_ALIGN_RIGHT, ui::DARK);
+        for (int r = 0; r < kSwRows; ++r) {
+            const int i = sw.lapCount - 1 - r;
+            if (i < 0) break;
+            const int top = kSwRowTop + r * kSwRowH;
+            const int base = top + (kSwRowH + rowDh) / 2;
+            epd_fill_rect({0, top, W, 1}, ui::INK, fb);
+            snprintf(buf, sizeof(buf), "%d", i + 1);
+            ui::text(rf, ui::CONTENT_X, base, buf, fb, EPD_DRAW_ALIGN_LEFT);
+            swFmtLap(buf, sizeof(buf), sw.lapSplitMs(i));
+            ui::text(rf, colRight(0), base, buf, fb, EPD_DRAW_ALIGN_RIGHT);
+            for (int c = 0; c < ms.n; ++c) {
+                swMetricValue(sw, ms.m[c], i, s.useMiles, buf, sizeof(buf));
+                ui::text(rf, colRight(c + 1), base, buf, fb,
+                         EPD_DRAW_ALIGN_RIGHT);
+            }
+        }
+    }
+
+    epd_fill_rect({0, footerRule, W, ui::RULE_HEAVY}, ui::INK, fb);
+    // START is the filled primary when there is something to start; while
+    // running, PAUSE is outlined like the others so the solid block flipping
+    // is itself the cue that the clock changed state.
+    stopwatchButton(kStopwatchToggle, sw.running ? "PAUSE" : "START",
+                    !sw.running, true, fb);
+    stopwatchButton(kStopwatchReset, "RESET", false, sw.canReset(), fb);
+    stopwatchButton(kStopwatchLap, "LAP", false, sw.canLap(), fb);
+}
+
+// ---------------------------------------------------------------------------
+// SEGMENT page — live Strava segments (segment_match.h). Design "A · Tiles".
+//
+// Everything sits in 2 px-bordered tiles on the content column (24 px side
+// margins, 14 px gaps), labelled with tracked bold caps, values in the
+// condensed numeral faces. Three layouts:
+//
+//   On segment (ACTIVE, and an ABANDONED effort's note):
+//     map tile (name + length · grade header; ridden part thick and solid,
+//     the rest thin and dashed; start ring, finish flag, the rider an arrow
+//     in a white disc; scale bar) / elevation tile (ridden part solid, the
+//     rest hatched under its outline, a rule at the rider) / SEGMENT TIME
+//     and the PR delta (the tile inverts while AHEAD) / POWER and HEART RATE,
+//     each only while that sensor reports (one alone spans the row; with
+//     neither the row is dropped and the map takes its height). The map and
+//     elevation tiles fill the column down to the footer.
+//   Approaching (IDLE with a segment within 5 km, and ARMED): the same map
+//     and elevation, the whole line solid and the profile all hatched, then
+//     TO START (an arrow, north up like the map, and the distance) and YOUR
+//     PR, and a TIMING STARTS AT THE LINE strip.
+//   Finished (DONE): a small map and profile side by side, NAME · DONE, the
+//     time huge, a detail line (length, grade, average speed, and power and
+//     heart rate when they were there), then the PR band: solid with NEW PR,
+//     WAS m:ss and the delta; bordered with PR m:ss and the delta otherwise.
+//
+// The map is the line alone, north up, fitted to its tile, no basemap: the
+// map screen's tiles are projected full-screen under a per-frame budget and
+// drawn without clipping, so an inset would be a second projection pass every
+// frame on the UI task.
+//
+// Refresh: the frame is static chrome (tiles, labels, the line) plus a few
+// values. During an effort the page repaints once a second for the clock;
+// between two frames only the numbers, the rider's marker and the profile's
+// rule change, so the driver's delta engine repaints those, not the panels.
+// The status bar carries no title on this page; with two or more segments
+// the list pager sits across the bottom. No footer either: the tiles run to the bottom margin. Strava's attribution is
+// on the apps' Starred segments row, where the data is synced.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Geometry.
+constexpr int kSegX = ui::CONTENT_X;            // 24
+constexpr int kSegW = ui::CONTENT_W;            // 492
+constexpr int kSegGap = 14;
+constexpr int kSegTop = ui::STATUS_H + kSegGap; // 78
+constexpr int kSegHalfW = (kSegW - kSegGap) / 2;  // 239
+constexpr int kSegPad = 16;                     // inside a tile
+// With two or more relevant segments the page wears the list pager
+// (ui_render_pager) across the bottom, like Navigate and Ride History: the
+// map gives up the height from the tiles' bottom margin (936) to the
+// pager's top (kPagerTop, 14 px over its boxes).
+constexpr int kSegPagedShrink = 936 - kPagerTop;   // 84
+
+// M:SS under the hour, H:MM:SS over.
+void segFmtTime(char* out, size_t cap, uint32_t ms) {
+    const uint32_t sec = ms / 1000;
+    if (sec >= 3600)
+        snprintf(out, cap, "%lu:%02lu:%02lu", (unsigned long)(sec / 3600),
+                 (unsigned long)(sec / 60 % 60), (unsigned long)(sec % 60));
+    else
+        snprintf(out, cap, "%lu:%02lu", (unsigned long)(sec / 60),
+                 (unsigned long)(sec % 60));
+}
+
+// "+0:12" behind, "-0:08" ahead; whole seconds, rounded.
+void segFmtDelta(char* out, size_t cap, int32_t ms) {
+    const int32_t a = ms < 0 ? -ms : ms;
+    const uint32_t sec = (uint32_t)(a + 500) / 1000;
+    const char sign = sec == 0 ? ' ' : ms < 0 ? '-' : '+';
+    if (sec >= 3600)
+        snprintf(out, cap, "%c%lu:%02lu:%02lu", sign, (unsigned long)(sec / 3600),
+                 (unsigned long)(sec / 60 % 60), (unsigned long)(sec % 60));
+    else
+        snprintf(out, cap, "%c%lu:%02lu", sign, (unsigned long)(sec / 60),
+                 (unsigned long)(sec % 60));
+    if (sign == ' ') memmove(out, out + 1, strlen(out));
+}
+
+// Distance in the rider's units, upper case: "819 M", "1.2 KM", "0.5 MI".
+void segFmtDist(char* out, size_t cap, float m, bool miles) {
+    units::navDist(out, cap, m, miles);
+    for (char* p = out; *p; ++p)
+        if (*p >= 'a' && *p <= 'z') *p -= 32;
+}
+// The same split into number and unit.
+void segDistParts(float m, bool miles, char* num, size_t cap, const char** unit) {
+    segFmtDist(num, cap, m, miles);
+    char* sp = strchr(num, ' ');
+    *unit = "";
+    if (sp) { *sp = 0; *unit = sp + 1; }
+}
+
+// Upper case inside the faces' ASCII charset (the app has already folded
+// accents away).
+void segUpper(const char* in, char* out, size_t cap) {
+    size_t n = 0;
+    for (const char* p = in; *p && n + 1 < cap; ++p) {
+        char c = *p;
+        if (c >= 'a' && c <= 'z') c -= 32;
+        if (c < ' ' || c > '~') continue;
+        out[n++] = c;
+    }
+    out[n] = 0;
+}
+
+// A tile: 2 px border, or solid ink when inverted.
+void segTile(const EpdRect& r, bool inverted, uint8_t* fb) {
+    if (inverted) {
+        epd_fill_rect(r, ui::INK, fb);
+        return;
+    }
+    for (int e = 0; e < ui::RULE; ++e)
+        epd_draw_rect({r.x + e, r.y + e, r.width - 2 * e, r.height - 2 * e}, ui::INK, fb);
+}
+
+// The tile's tracked caps label, top left; returns its baseline.
+int segLabel(const EpdRect& r, const char* text, uint8_t color, uint8_t* fb) {
+    const int base = r.y + 14 + 15;
+    ui::label(r.x + kSegPad + ui::labelWidth(&Arial_L, text) / 2, base, text, fb,
+              color, &Arial_L);
+    return base;
+}
+
+// A run of strings with a drawn middle dot between them (the faces carry no
+// U+00B7). Left-aligned at x, or centred on x when `centre`.
+int segDotsWidth(const EpdFont* f, const char* const* parts, int n) {
+    int w = 0;
+    for (int i = 0; i < n; ++i) w += ui::textWidth(f, parts[i]) + (i ? 22 : 0);
+    return w;
+}
+void segDots(const EpdFont* f, int x, int base, const char* const* parts, int n,
+             bool centre, uint8_t color, uint8_t* fb) {
+    if (centre) x -= segDotsWidth(f, parts, n) / 2;
+    const int dotY = base - epdc_digit_height(f) / 2 - 2;
+    for (int i = 0; i < n; ++i) {
+        if (i) {
+            epd_fill_rect({x + 9, dotY, 4, 4}, color, fb);
+            x += 22;
+        }
+        ui::text(f, x, base, parts[i], fb, EPD_DRAW_ALIGN_LEFT, color);
+        x += ui::textWidth(f, parts[i]);
+    }
+}
+
+// Largest of `faces` (largest first) whose `hint` fits `w` x `h`.
+const EpdFont* segFit(const EpdFont* const* faces, int n, const char* hint, int w, int h) {
+    for (int i = 0; i < n; ++i)
+        if (epdc_digit_height(faces[i]) <= h && ui::textWidth(faces[i], hint) <= w)
+            return faces[i];
+    return faces[n - 1];
+}
+
+// A round-capped stroke: discs stamped along it.
+void segThick(int x0, int y0, int x1, int y1, int r, uint8_t* fb) {
+    const int dx = x1 - x0, dy = y1 - y0;
+    const int n = (int)sqrtf((float)(dx * dx + dy * dy));
+    for (int i = 0; i <= n; ++i) {
+        const int x = n ? x0 + dx * i / n : x0, y = n ? y0 + dy * i / n : y0;
+        if (r <= 1) epd_fill_rect({x - r, y - r, 2 * r + 1, 2 * r + 1}, ui::INK, fb);
+        else epd_fill_circle(x, y, r, ui::INK, fb);
+    }
+}
+
+// A dashed stroke `w` px wide; `phase` carries the pattern across legs so a
+// many-pointed line reads as one even dash.
+void segDashed(int x0, int y0, int x1, int y1, int w, float on, float period,
+               float& phase, uint8_t* fb) {
+    const float dx = (float)(x1 - x0), dy = (float)(y1 - y0);
+    const float len = sqrtf(dx * dx + dy * dy);
+    for (float d = 0; d <= len; d += 1.0f) {
+        if (fmodf(phase + d, period) < on) {
+            const int x = x0 + (int)(len > 0 ? dx * d / len : 0);
+            const int y = y0 + (int)(len > 0 ? dy * d / len : 0);
+            epd_fill_rect({x - w / 2, y - w / 2, w, w}, ui::INK, fb);
+        }
+    }
+    phase = fmodf(phase + len, period);
+}
+
+// The arrow of the TO START tile and the rider marker: a notched dart
+// pointing `deg` (0 = up), `len` px tip to tail.
+void segArrow(int cx, int cy, float deg, float len, uint8_t color, uint8_t* fb) {
+    const float a = deg * 0.0174533f, s = sinf(a), c = cosf(a);
+    auto pt = [&](float px, float py, int& x, int& y) {   // dart frame: +y down
+        x = cx + (int)lroundf(px * c - py * s);
+        y = cy + (int)lroundf(px * s + py * c);
+    };
+    int tx, ty, lx, ly, rx, ry, nx, ny;
+    pt(0, -len / 2, tx, ty);
+    pt(-len * 0.4f, len / 2, lx, ly);
+    pt(len * 0.4f, len / 2, rx, ry);
+    pt(0, len * 0.27f, nx, ny);
+    epd_fill_triangle(tx, ty, lx, ly, nx, ny, color, fb);
+    epd_fill_triangle(tx, ty, nx, ny, rx, ry, color, fb);
+}
+
+// A tidy scale-bar length: the largest 1/2/5 x 10^n in the rider's units
+// that fits `maxM`. Returns metres; `label` gets "500 M" / "0.5 MI".
+float segScaleLen(float maxM, bool miles, char* label, size_t cap) {
+    static const float steps[] = {1, 2, 5};
+    const float unitM = miles ? 1609.344f : 1.0f;
+    float best = 0;
+    for (float p = miles ? 0.01f : 10.0f; p <= 100000; p *= 10)
+        for (float st : steps)
+            if (st * p * unitM <= maxM) best = st * p;
+    if (best <= 0) best = miles ? 0.01f : 10.0f;
+    if (miles) {
+        if (best < 0.1f) snprintf(label, cap, "%d FT", (int)lroundf(best * 5280));
+        else snprintf(label, cap, "%g MI", best);
+    } else if (best >= 1000) {
+        snprintf(label, cap, "%g KM", best / 1000);
+    } else {
+        snprintf(label, cap, "%d M", (int)best);
+    }
+    return best * unitM;
+}
+
+enum SegMapMode : uint8_t { MAP_APPROACH, MAP_ACTIVE, MAP_DONE };
+
+// "2.1 KM", "5.7%": the facts for a header.
+void segFacts(const seg::Segment& sg, bool miles, char* d, size_t dcap, char* g,
+              size_t gcap) {
+    segFmtDist(d, dcap, sg.lenM, miles);
+    snprintf(g, gcap, "%.1f%%", sg.gradeD / 10.0f);
+}
+
+// The map tile. `header` draws the name and length · grade across its top.
+void segMapTile(const seg::View& v, const seg::Segment& sg, const EpdRect& r,
+                SegMapMode mode, float doneM, bool header, bool scaleBar, bool miles,
+                uint8_t* fb) {
+    segTile(r, false, fb);
+    const seg::SegmentDb& db = *v.db;
+    const float* X = db.x + sg.first;
+    const float* Y = db.y + sg.first;
+    const float* C = db.cum + sg.first;
+    int top = r.y + 14;
+    if (header) {
+        char d[16], g[16], name[seg::NAME_BYTES + 1], fit[seg::NAME_BYTES + 3];
+        segFacts(sg, miles, d, sizeof(d), g, sizeof(g));
+        const char* parts[] = {d, g};
+        const int fw = segDotsWidth(&Arial_L, parts, 2);
+        const int base = r.y + 14 + epdc_digit_height(&Arial_B);
+        segDots(&Arial_L, r.x + r.width - kSegPad - fw, base, parts, 2, false, ui::INK, fb);
+        segUpper(sg.name, name, sizeof(name));
+        fitText(&Arial_B, name, r.width - 2 * kSegPad - fw - 16, fit, sizeof(fit));
+        ui::text(&Arial_B, r.x + kSegPad, base, fit, fb, EPD_DRAW_ALIGN_LEFT);
+        top = base + 16;
+    }
+    // The drawing box, inside the tile, above the scale bar's strip.
+    const int pad = mode == MAP_DONE ? 22 : 26;
+    const int bx = r.x + pad, by = top + (header ? 8 : pad - 6);
+    const int bw = r.width - 2 * pad;
+    const int bh = r.y + r.height - (scaleBar ? 34 : pad) - by;
+    float minX = sg.minX, maxX = sg.maxX, minY = sg.minY, maxY = sg.maxY;
+    // Approaching: the rider in the frame too, when the start is close.
+    const bool riderNear = mode == MAP_APPROACH && v.riderValid &&
+                           sqrtf(v.riderX * v.riderX + v.riderY * v.riderY) < 1500;
+    if (riderNear) {
+        minX = fminf(minX, v.riderX); maxX = fmaxf(maxX, v.riderX);
+        minY = fminf(minY, v.riderY); maxY = fmaxf(maxY, v.riderY);
+    }
+    const float spanX = fmaxf(maxX - minX, 50.0f), spanY = fmaxf(maxY - minY, 50.0f);
+    const float k = fminf(bw / spanX, bh / spanY);
+    const float midX = (minX + maxX) / 2, midY = (minY + maxY) / 2;
+    const int cx = bx + bw / 2, cy = by + bh / 2;
+    auto sx = [&](float x) { return cx + (int)lroundf((x - midX) * k); };
+    auto sy = [&](float y) { return cy - (int)lroundf((y - midY) * k); };
+
+    if (riderNear) {   // a dotted lead-in from the rider to the start
+        float ph = 0;
+        segDashed(sx(v.riderX), sy(v.riderY), sx(X[0]), sy(Y[0]), 2, 4, 9, ph, fb);
+        epd_fill_circle(sx(v.riderX), sy(v.riderY), 6, ui::INK, fb);
+    }
+    if (mode == MAP_ACTIVE) {
+        // Still to ride, thin and dashed; then the ridden part over it.
+        float phase = 0;
+        for (int i = 0; i + 1 < sg.nPts; ++i) {
+            if (doneM >= C[i + 1]) continue;
+            float ax = X[i], ay = Y[i];
+            if (doneM > C[i]) {
+                const float t = (doneM - C[i]) / fmaxf(C[i + 1] - C[i], 1e-3f);
+                ax = X[i] + t * (X[i + 1] - X[i]);
+                ay = Y[i] + t * (Y[i + 1] - Y[i]);
+            }
+            segDashed(sx(ax), sy(ay), sx(X[i + 1]), sy(Y[i + 1]), 3, 7, 14, phase, fb);
+        }
+        for (int i = 0; i + 1 < sg.nPts && doneM > C[i]; ++i) {
+            float ex = X[i + 1], ey = Y[i + 1];
+            if (doneM < C[i + 1]) {
+                const float t = (doneM - C[i]) / fmaxf(C[i + 1] - C[i], 1e-3f);
+                ex = X[i] + t * (X[i + 1] - X[i]);
+                ey = Y[i] + t * (Y[i + 1] - Y[i]);
+            }
+            segThick(sx(X[i]), sy(Y[i]), sx(ex), sy(ey), 4, fb);
+        }
+    } else {
+        const int rr = mode == MAP_DONE ? 4 : 2;
+        for (int i = 0; i + 1 < sg.nPts; ++i)
+            segThick(sx(X[i]), sy(Y[i]), sx(X[i + 1]), sy(Y[i + 1]), rr, fb);
+    }
+
+    // Start: an open circle. Finish: a flag square, two quarters filled.
+    const int sr = mode == MAP_DONE ? 9 : 11;
+    epd_fill_circle(sx(X[0]), sy(Y[0]), sr, ui::INK, fb);
+    epd_fill_circle(sx(X[0]), sy(Y[0]), sr - 4, ui::PAPER, fb);
+    const int fs = mode == MAP_DONE ? 16 : 18;
+    const int fx = sx(X[sg.nPts - 1]) - fs / 2, fy = sy(Y[sg.nPts - 1]) - fs / 2;
+    epd_fill_rect({fx, fy, fs, fs}, ui::INK, fb);
+    epd_fill_rect({fx + 3, fy + 3, fs - 6, fs - 6}, ui::PAPER, fb);
+    epd_fill_rect({fx, fy, fs / 2, fs / 2}, ui::INK, fb);
+    epd_fill_rect({fx + fs / 2, fy + fs / 2, fs / 2, fs / 2}, ui::INK, fb);
+
+    // The rider mid-effort: an arrow along the line, in a white disc.
+    if (mode == MAP_ACTIVE && v.riderValid) {
+        const int rx = sx(v.riderX), ry = sy(v.riderY);
+        int i = 0;
+        while (i + 2 < sg.nPts && C[i + 1] < doneM) ++i;
+        const float dir = atan2f(X[i + 1] - X[i], Y[i + 1] - Y[i]) * 57.29578f;
+        epd_fill_circle(rx, ry, 20, ui::INK, fb);
+        epd_fill_circle(rx, ry, 17, ui::PAPER, fb);
+        segArrow(rx, ry, dir, 24, ui::INK, fb);
+    }
+
+    if (scaleBar) {
+        char lab[16];
+        const float barM = segScaleLen(bw / 4.0f / k, miles, lab, sizeof(lab));
+        const int barW = (int)lroundf(barM * k);
+        const int sbx = r.x + kSegPad, sby = r.y + r.height - 18;
+        epd_fill_rect({sbx, sby, barW, 3}, ui::INK, fb);
+        ui::text(&Arial_L, sbx + barW + 8, sby + 5, lab, fb, EPD_DRAW_ALIGN_LEFT);
+    }
+}
+
+// The elevation tile. `doneM` < 0 = nothing ridden (all hatched); >= lenM =
+// all ridden (all solid). `rightText` goes in the header's right.
+void segProfileTile(const seg::View& v, const seg::Segment& sg, const EpdRect& r,
+                    float doneM, bool marker, const char* rightText, uint8_t* fb) {
+    segTile(r, false, fb);
+    const int lb = segLabel(r, "ELEVATION", ui::INK, fb);
+    ui::text(&Arial_L, r.x + r.width - kSegPad, lb, rightText, fb, EPD_DRAW_ALIGN_RIGHT);
+    const int x0 = r.x + kSegPad, w = r.width - 2 * kSegPad;
+    const int top = lb + 12, base = r.y + r.height - 12;
+    if (!sg.hasElev || sg.lenM <= 0) {
+        epd_fill_rect({x0, base, w, 2}, ui::INK, fb);
+        ui::text(&Arial_L, r.x + r.width / 2, (top + base) / 2 + 6, "NO ELEVATION - SYNC AGAIN",
+                 fb, EPD_DRAW_ALIGN_CENTER, ui::DARK);
+        return;
+    }
+    // A flat segment must not look like a wall: at least 20 m of range.
+    float lo = sg.minElevM, hi = sg.maxElevM;
+    if (hi - lo < 20) {
+        const float mid = (hi + lo) / 2;
+        lo = mid - 10;
+        hi = mid + 10;
+    }
+    const int h = base - top;
+    const int doneX = doneM < 0 ? x0 - 1 : x0 + (int)lroundf(fminf(doneM / sg.lenM, 1) * w);
+    const seg::SegmentDb& db = *v.db;
+    int prevY = -1;
+    for (int c = 0; c < w; ++c) {
+        const float e = seg::elevAt(db, sg, (c + 0.5f) / w * sg.lenM);
+        const int y = base - (int)lroundf((e - lo) / (hi - lo) * h);
+        const int x = x0 + c;
+        if (x < doneX) {
+            epd_fill_rect({x, y, 1, base - y}, ui::INK, fb);
+        } else {
+            // 45 degree hatch, 2 px lines every 6, under a 3 px outline.
+            for (int yy = y; yy < base; ++yy)
+                if ((x + yy) % 6 < 2) epd_draw_pixel(x, yy, ui::INK, fb);
+            const int ya0 = prevY < 0 ? y : prevY;
+            const int ya = ya0 < y ? ya0 : y, yb = ya0 < y ? y : ya0;
+            epd_fill_rect({x, ya - 1, 1, yb - ya + 3}, ui::INK, fb);
+        }
+        prevY = y;
+    }
+    epd_fill_rect({x0, base, w, 2}, ui::INK, fb);
+    if (marker && doneM >= 0 && doneM < sg.lenM)
+        epd_fill_rect({doneX - 1, top - 6, 3, base - top + 6}, ui::INK, fb);
+}
+
+// "68 - 200 M" in the rider's units.
+void segElevRange(const seg::Segment& sg, bool miles, char* out, size_t cap) {
+    if (!sg.hasElev) { snprintf(out, cap, "--"); return; }
+    snprintf(out, cap, "%d - %d %s", (int)lroundf(units::elev(sg.minElevM, miles)),
+             (int)lroundf(units::elev(sg.maxElevM, miles)), units::elevLabel(miles));
+}
+
+// A tile with a label and one big value (and an optional unit after it),
+// centred in the space under the label.
+void segValueTile(const EpdRect& r, const char* label, const char* value,
+                  const char* unit, bool inverted, uint8_t* fb) {
+    static const EpdFont* const faces[] = {&Impact_B, &Impact_M, &Impact_A, &Impact_V, &Impact_T};
+    segTile(r, inverted, fb);
+    const uint8_t fg = inverted ? ui::PAPER : ui::INK;
+    const int lb = segLabel(r, label, fg, fb);
+    const int uw = unit && unit[0] ? ui::textWidth(&Arial_L, unit) + 8 : 0;
+    const int maxH = r.height >= 150 ? 72 : 48;
+    const EpdFont* f = segFit(faces, 5, value, r.width - 2 * kSegPad - uw, maxH);
+    const int dh = epdc_digit_height(f);
+    const int base = unit && unit[0] ? r.y + r.height - 16
+                                     : (lb + 6 + r.y + r.height) / 2 + dh / 2;
+    const int vw = ui::textWidth(f, value);
+    const int x = r.x + (r.width - vw - uw) / 2;
+    ui::text(f, x, base, value, fb, EPD_DRAW_ALIGN_LEFT, fg);
+    if (uw) ui::text(&Arial_L, x + vw + 8, base - 6, unit, fb, EPD_DRAW_ALIGN_LEFT, fg);
+}
+
+// Centred message block for the states with nothing to draw.
+void segMessage(int mid, const char* head, const char* l1, const char* l2,
+                uint8_t* fb) {
+    const int W = epd_rotated_display_width();
+    ui::text(&Impact_M, W / 2, mid, head, fb, EPD_DRAW_ALIGN_CENTER);
+    char line[96];
+    if (l1 && l1[0]) {
+        fitText(&Arial_B, l1, ui::CONTENT_W, line, sizeof(line));
+        ui::text(&Arial_B, W / 2, mid + 56, line, fb, EPD_DRAW_ALIGN_CENTER, ui::DARK);
+    }
+    if (l2 && l2[0]) {
+        fitText(&Arial_B, l2, ui::CONTENT_W, line, sizeof(line));
+        ui::text(&Arial_B, W / 2, mid + 88, line, fb, EPD_DRAW_ALIGN_CENTER, ui::DARK);
+    }
+}
+
+// --- The three layouts --------------------------------------------------
+
+void segOnSegment(const RideState& s, const seg::View& v, const seg::Segment* sg,
+                  int shrink, uint8_t* fb) {
+    const bool power = s.powerConnected, hr = s.hrConnected;
+    const bool sensors = power || hr;
+    int y = kSegTop;
+    char t[24], u[24];
+
+    // Map and elevation take what the time / delta and sensor rows leave,
+    // down to the footer; the map gets the sensor row's height when there
+    // is none.
+    const EpdRect map = {kSegX, y, kSegW, (sensors ? 396 : 522) - shrink};
+    if (sg) segMapTile(v, *sg, map, MAP_ACTIVE, v.doneM, true, true, s.useMiles, fb);
+    else segTile(map, false, fb);
+    if (v.phase == seg::ACTIVE && v.offRoute) {
+        const EpdRect band = {map.x, map.y + map.height - 52, map.width, 52};
+        epd_fill_rect(band, ui::INK, fb);
+        ui::label(band.x + band.width / 2, band.y + 34, "OFF THE SEGMENT - GET BACK ON",
+                  fb, ui::PAPER, &Arial_L);
+    }
+    y += map.height + kSegGap;
+    const EpdRect elev = {kSegX, y, kSegW, 142};
+    if (sg) {
+        segElevRange(*sg, s.useMiles, t, sizeof(t));
+        segProfileTile(v, *sg, elev, v.doneM, true, t, fb);
+    } else {
+        segTile(elev, false, fb);
+    }
+    y += elev.height + kSegGap;
+
+    // SEGMENT TIME and the PR delta.
+    segFmtTime(t, sizeof(t), v.elapsedMs);
+    segValueTile({kSegX, y, kSegHalfW, 166}, "SEGMENT TIME", t, nullptr, false, fb);
+    const char* label;
+    bool inv = false;
+    if (v.phase == seg::ABANDONED) {
+        label = "ABANDONED";
+        snprintf(u, sizeof(u), "--");
+    } else if (!v.haveDelta) {
+        label = "NO PR YET";
+        snprintf(u, sizeof(u), "--");
+    } else {
+        segFmtDelta(u, sizeof(u), v.deltaMs);
+        const bool even = u[0] != '+' && u[0] != '-';
+        label = even ? "ON PR PACE" : v.deltaMs < 0 ? "AHEAD OF PR" : "BEHIND PR";
+        inv = !even && v.deltaMs < 0;
+    }
+    segValueTile({kSegX + kSegHalfW + kSegGap, y, kSegHalfW, 166}, label, u, nullptr, inv, fb);
+    y += 166 + kSegGap;
+
+    // POWER / HEART RATE, only while they report; one alone spans the row.
+    if (sensors) {
+        const int w = power && hr ? kSegHalfW : kSegW;
+        int x = kSegX;
+        if (power) {
+            const uint16_t p = s.power3sW != 0xFFFF ? s.power3sW : s.powerW;
+            if (p == 0xFFFF) snprintf(t, sizeof(t), "--");
+            else snprintf(t, sizeof(t), "%u", (unsigned)p);
+            segValueTile({x, y, w, 112}, "POWER", t, "W", false, fb);
+            x += w + kSegGap;
+        }
+        if (hr) {
+            if (s.heartRateBpm == 0xFF) snprintf(t, sizeof(t), "--");
+            else snprintf(t, sizeof(t), "%u", (unsigned)s.heartRateBpm);
+            segValueTile({x, y, w, 112}, "HEART RATE", t, "BPM", false, fb);
+        }
+    }
+}
+
+void segApproach(const RideState& s, const seg::View& v, const seg::Segment& sg,
+                 int shrink, uint8_t* fb) {
+    char t[24];
+    int y = kSegTop;
+    segMapTile(v, sg, {kSegX, y, kSegW, 360 - shrink}, MAP_APPROACH, -1, true, true,
+               s.useMiles, fb);
+    y += 360 - shrink + kSegGap;
+    segElevRange(sg, s.useMiles, t, sizeof(t));
+    segProfileTile(v, sg, {kSegX, y, kSegW, 180}, -1, false, t, fb);
+    y += 180 + kSegGap;
+
+    // TO START: an arrow (north up, like the map) and the distance.
+    float distM = v.nearestM, brg = v.nearestBearingDeg;
+    if (v.phase == seg::ARMED && v.riderValid) {
+        distM = sqrtf(v.riderX * v.riderX + v.riderY * v.riderY);
+        brg = seg::bearingDeg(-v.riderX, -v.riderY);
+    }
+    const EpdRect ts = {kSegX, y, kSegHalfW, 224};
+    segTile(ts, false, fb);
+    segLabel(ts, "TO START", ui::INK, fb);
+    const char* unit;
+    segDistParts(distM, s.useMiles, t, sizeof(t), &unit);
+    static const EpdFont* const faces[] = {&Impact_A, &Impact_V, &Impact_T};
+    const int uw = ui::textWidth(&Arial_L, unit);
+    const EpdFont* f = segFit(faces, 3, t, ts.width - 2 * kSegPad - 50 - uw - 8, 60);
+    const int vw = ui::textWidth(f, t);
+    const int total = 40 + 10 + vw + 6 + uw;
+    const int x0 = ts.x + (ts.width - total) / 2;
+    const int base = ts.y + 44 + (ts.height - 44) / 2 + epdc_digit_height(f) / 2;
+    segArrow(x0 + 20, base - epdc_digit_height(f) / 2, brg, 34, ui::INK, fb);
+    ui::text(f, x0 + 50, base, t, fb, EPD_DRAW_ALIGN_LEFT);
+    ui::text(&Arial_L, x0 + 50 + vw + 6, base - 4, unit, fb, EPD_DRAW_ALIGN_LEFT);
+
+    if (sg.prSec > 0) segFmtTime(t, sizeof(t), sg.prSec * 1000u);
+    else snprintf(t, sizeof(t), "--");
+    segValueTile({kSegX + kSegHalfW + kSegGap, y, kSegHalfW, 224}, "YOUR PR", t, nullptr,
+                 false, fb);
+    y += 224 + kSegGap;
+
+    const EpdRect strip = {kSegX, y, kSegW, 52};
+    segTile(strip, false, fb);
+    ui::label(strip.x + strip.width / 2, strip.y + 33,
+              v.phase == seg::ARMED ? "READY - TIMING STARTS AS YOU GO"
+                                    : "TIMING STARTS AT THE LINE",
+              fb, ui::INK, &Arial_L);
+}
+
+void segDone(const RideState& s, const seg::View& v, const seg::Segment* sg,
+             uint8_t* fb) {
+    char t[24], buf[64];
+    int y = kSegTop;
+    const EpdRect map = {kSegX, y, kSegHalfW, 300};
+    const EpdRect elev = {kSegX + kSegHalfW + kSegGap, y, kSegHalfW, 300};
+    if (sg) {
+        segMapTile(v, *sg, map, MAP_DONE, sg->lenM, false, false, s.useMiles, fb);
+        if (sg->hasElev)
+            snprintf(t, sizeof(t), "+%d %s", (int)lroundf(units::elev(sg->gainM, s.useMiles)),
+                     units::elevLabel(s.useMiles));
+        else
+            snprintf(t, sizeof(t), "--");
+        segProfileTile(v, *sg, elev, 1e9f, false, t, fb);
+    } else {
+        segTile(map, false, fb);
+        segTile(elev, false, fb);
+    }
+    y += 300 + kSegGap;
+
+    // NAME · DONE, the time, the details.
+    char name[seg::NAME_BYTES + 1], fit[seg::NAME_BYTES + 3];
+    segUpper(v.name, name, sizeof(name));
+    const int doneW = ui::labelWidth(&Arial_L, "DONE");
+    fitText(&Arial_L, name, kSegW - doneW - 40, fit, sizeof(fit));
+    const int lb = y + 24;
+    const int nw = ui::labelWidth(&Arial_L, fit);
+    ui::label(kSegX + nw / 2, lb, fit, fb, ui::INK, &Arial_L);
+    epd_fill_rect({kSegX + nw + 9, lb - 7, 4, 4}, ui::INK, fb);
+    ui::label(kSegX + nw + 22 + doneW / 2, lb, "DONE", fb, ui::INK, &Arial_L);
+    segFmtTime(t, sizeof(t), v.elapsedMs);
+    static const EpdFont* const big[] = {&Impact_XL, &Impact_C, &Impact_H, &Impact_B};
+    const EpdFont* tf = segFit(big, 4, t, kSegW, 170);
+    const int tb = lb + 14 + epdc_digit_height(tf);
+    ui::text(tf, kSegX - 4, tb, t, fb, EPD_DRAW_ALIGN_LEFT);
+
+    char d[16], g[16], spd[24], pw[16], hb[24];
+    units::navDist(d, sizeof(d), v.lenM, s.useMiles);
+    snprintf(g, sizeof(g), "%.1f%%", v.gradeD / 10.0f);
+    const float kmh = v.elapsedMs > 0 ? v.lenM / (v.elapsedMs / 1000.0f) * 3.6f : 0;
+    snprintf(spd, sizeof(spd), "%.1f %s", units::speed(kmh, s.useMiles),
+             s.useMiles ? "mph" : "km/h");
+    const char* parts[5];
+    int n = 0;
+    parts[n++] = d;
+    parts[n++] = g;
+    parts[n++] = spd;
+    if (v.avgPowerW != 0xFFFF) {
+        snprintf(pw, sizeof(pw), "%u W", (unsigned)v.avgPowerW);
+        parts[n++] = pw;
+    }
+    if (v.avgHrBpm) {
+        snprintf(hb, sizeof(hb), "%u bpm", (unsigned)v.avgHrBpm);
+        parts[n++] = hb;
+    }
+    // "avg" closes the line; on the last part so the dots stay between values.
+    snprintf(buf, sizeof(buf), "%s avg", parts[n - 1]);
+    parts[n - 1] = buf;
+    // The body face when it fits, the label face when it doesn't; a part
+    // dropped from the end only if even that is too wide.
+    const EpdFont* df = segDotsWidth(&Arial_B, parts, n) <= kSegW ? &Arial_B : &Arial_L;
+    while (n > 3 && segDotsWidth(df, parts, n) > kSegW) --n;
+    segDots(df, kSegX, tb + 34, parts, n, false, ui::INK, fb);
+    y = tb + 34 + 26;
+
+    // The PR band.
+    const EpdRect band = {kSegX, y, kSegW, 150};
+    const bool pr = v.newPr;
+    segTile(band, pr, fb);
+    const uint8_t fg = pr ? ui::PAPER : ui::INK;
+    char head[24], sub[32];
+    if (pr && v.prSec > 0) {
+        snprintf(head, sizeof(head), "NEW PR");
+        segFmtTime(t, sizeof(t), v.prSec * 1000u);
+        snprintf(sub, sizeof(sub), "WAS %s", t);
+    } else if (pr) {
+        snprintf(head, sizeof(head), "NEW PR");
+        snprintf(sub, sizeof(sub), "YOUR FIRST EFFORT");
+    } else {
+        segFmtTime(t, sizeof(t), v.prSec * 1000u);
+        snprintf(head, sizeof(head), "PR %s", t);
+        snprintf(sub, sizeof(sub), v.haveDelta && v.deltaMs == 0 ? "TIED" : "SLOWER THAN YOUR PR");
+    }
+    const int hb2 = band.y + band.height / 2 + 6;
+    ui::text(&Impact_V, band.x + 28, hb2, head, fb, EPD_DRAW_ALIGN_LEFT, fg);
+    ui::label(band.x + 28 + ui::labelWidth(&Arial_L, sub) / 2, hb2 + 32, sub, fb, fg, &Arial_L);
+    if (v.haveDelta) {
+        segFmtDelta(t, sizeof(t), v.deltaMs);
+        ui::text(&Impact_M, band.x + band.width - 28, band.y + band.height / 2 +
+                 epdc_digit_height(&Impact_M) / 2, t, fb, EPD_DRAW_ALIGN_RIGHT, fg);
+    }
+}
+
+}  // namespace
+
+void ui_render_segment(const RideState& s, const seg::View& v, uint8_t* fb) {
+    g_dashToned = false;
+    g_tonedCount = 0;
+    // No title: the bar as the ride pages wear it, clock and phone, the
+    // GPS / sensor / pause chips, battery.
+    ui::statusBar(s, fb);
+    // Two or more relevant segments: the list pager across the bottom
+    // (ui_render_pager, as Navigate and Ride History), "n / N" between its
+    // arrows; the tiles above give up its height. The finished layout ends
+    // above it anyway.
+    const bool paged = v.listCount >= 2;
+    const int shrink = paged ? kSegPagedShrink : 0;
+    // No rule: the tiles' own borders end the content, as between tiles.
+    if (paged) ui_render_pager(v.listPos - 1, 1, v.listCount, nullptr, fb, true, false);
+    char buf[96];
+
+    const seg::Segment* sg =
+        v.db && v.segIndex >= 0 && v.segIndex < v.db->count ? &v.db->segs[v.segIndex] : nullptr;
+
+    switch (v.phase) {
+        case seg::ACTIVE:
+        case seg::ABANDONED:
+            segOnSegment(s, v, sg, shrink, fb);
+            return;
+        case seg::DONE:
+            segDone(s, v, sg, fb);
+            return;
+        case seg::ARMED:
+            if (sg) { segApproach(s, v, *sg, shrink, fb); return; }
+            break;
+        case seg::IDLE:
+            if (v.haveNearest && sg) { segApproach(s, v, *sg, shrink, fb); return; }
+            break;
+    }
+    if (v.count <= 0) {
+        segMessage(420, "NO SEGMENTS", "Star segments on Strava, then in the app:",
+                   "Settings > Accounts > Strava > Sync.", fb);
+        return;
+    }
+    snprintf(buf, sizeof(buf), "%d starred segment%s on the device.", v.count,
+             v.count == 1 ? "" : "s");
+    segMessage(420, s.gpsFix || s.phoneFixValid ? "NONE NEARBY" : "NO GPS FIX",
+               s.gpsFix || s.phoneFixValid ? "None of them starts within 5 km."
+                                           : "Waiting for a position.",
+               buf, fb);
 }

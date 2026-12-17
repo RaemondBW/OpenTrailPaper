@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -24,6 +23,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.raemond.opentrailpaper.data.BoundingBox
 import com.raemond.opentrailpaper.data.LatLon
+import com.raemond.opentrailpaper.map.HexBadge
 import com.raemond.opentrailpaper.map.HexOverlay
 import com.raemond.opentrailpaper.map.MapMarkers
 import com.raemond.opentrailpaper.map.MapStyle
@@ -95,7 +95,8 @@ data class MapDestination(val name: String, val coordinate: LatLon)
  */
 data class MeshNodePin(
     val id: Int,
-    val label: String,          // shown on the callout
+    val label: String,          // drawn under the pin, always visible: "ALEX · 2 hops"
+    val title: String,          // callout heading when tapped: long name or id
     val detail: String,         // second callout line: signal, age, precision
     val coordinate: LatLon,
     /**
@@ -170,7 +171,10 @@ fun OsmMap(
             // Tiles that haven't arrived show paper rather than osmdroid's grey
             // graph-paper grid, so a map loading looks like a map, not a fault.
             overlayManager.tilesOverlay.loadingBackgroundColor = Palette.paper.toArgb()
-            overlayManager.tilesOverlay.loadingLineColor = Palette.hairline.toArgb()
+            overlayManager.tilesOverlay.loadingLineColor = Palette.paper.toArgb()
+            // Muted and desaturated, the e-ink look: the basemap in greys so
+            // the route, coverage and markers in ink are what reads.
+            overlayManager.tilesOverlay.setColorFilter(MapStyle.einkFilter())
             controller.setZoom(12.0)
         }
     }
@@ -184,6 +188,7 @@ fun OsmMap(
         TilesOverlay(MapTileProviderBasic(context, MapStyle.labels), context).apply {
             loadingBackgroundColor = android.graphics.Color.TRANSPARENT
             loadingLineColor = android.graphics.Color.TRANSPARENT
+            setColorFilter(MapStyle.einkFilter())
         }
     }
 
@@ -323,7 +328,7 @@ fun MapAttribution(modifier: Modifier = Modifier) {
         color = Palette.muted,
         maxLines = 1,
         modifier = modifier
-            .background(Palette.paper.copy(alpha = 0.72f), RoundedCornerShape(4.dp))
+            .background(Palette.paper.copy(alpha = 0.72f))
             .padding(horizontal = 5.dp, vertical = 2.dp),
     )
 }
@@ -395,22 +400,35 @@ private fun rebuildContent(
                     SelectionHex.Kind.PENDING -> HexOverlay.Style.SELECTION_PENDING
                     SelectionHex.Kind.DONE -> HexOverlay.Style.SELECTION_DONE
                     SelectionHex.Kind.EXCLUDED -> HexOverlay.Style.SELECTION_EXCLUDED
+                    SelectionHex.Kind.UPDATE -> HexOverlay.Style.SELECTION_UPDATE
+                    SelectionHex.Kind.CURRENT -> HexOverlay.Style.SELECTION_CURRENT
                 },
             ),
         )
     }
+    // A selected hex is drawn once, in its selection style (the same state
+    // colour, heavier) — not again as coverage over it. Its badge still shows.
+    val selected = selection.mapTo(HashSet()) { it.id }
     for (hex in outlines) {
+        val badge = if (showChecks && hex.synced && !hex.missing) {
+            HexBadge.Badge(hex.update, hex.poi)
+        } else null
         flats.add(
             HexOverlay.Hex(
-                hex.hexagon,
+                if (hex.id in selected) emptyList() else hex.hexagon,
                 when {
                     hex.missing -> HexOverlay.Style.MISSING
+                    hex.synced && hex.update -> HexOverlay.Style.OUTLINE_UPDATE
                     hex.synced -> HexOverlay.Style.OUTLINE_SYNCED
                     else -> HexOverlay.Style.OUTLINE_PHONE
                 },
-                check = showChecks && hex.synced && !hex.missing,
+                badge,
             ),
         )
+        if (hex.id in selected && badge != null) {
+            // Badge only: the selection polygon below carries the hex itself.
+            flats.add(HexOverlay.Hex(hex.hexagon, HexOverlay.Style.BADGE_ONLY, badge))
+        }
     }
     if (flats.isNotEmpty()) add(HexOverlay(flats, density))
 
@@ -420,25 +438,30 @@ private fun rebuildContent(
 
     // Last, so the route always sits on top of the coverage.
     if (route != null && route.size > 1) {
-        val line = Polyline(map)
-        line.setPoints(route.map { GeoPoint(it.lat, it.lon) })
-        line.outlinePaint.color = Palette.accent.toArgb()
-        line.outlinePaint.strokeWidth = 5f * density
-        line.outlinePaint.strokeCap = android.graphics.Paint.Cap.ROUND
-        line.outlinePaint.strokeJoin = android.graphics.Paint.Join.ROUND
-        add(line)
+        // Ink on a white casing, so the line holds up over any grey.
+        val points = route.map { GeoPoint(it.lat, it.lon) }
+        for ((color, width) in listOf(Palette.paper to 9f, Palette.ink to 5f)) {
+            val line = Polyline(map)
+            line.setPoints(points)
+            line.outlinePaint.color = color.toArgb()
+            line.outlinePaint.strokeWidth = width * density
+            line.outlinePaint.strokeCap = android.graphics.Paint.Cap.ROUND
+            line.outlinePaint.strokeJoin = android.graphics.Paint.Join.ROUND
+            add(line)
+        }
     }
 
     for (n in meshNodes) {
         val marker = Marker(map)
         marker.position = GeoPoint(n.coordinate.lat, n.coordinate.lon)
-        marker.title = n.label
+        marker.title = n.title
         marker.snippet = n.detail
-        marker.icon = android.graphics.drawable.BitmapDrawable(
-            map.resources,
-            MapMarkers.meshNodePin(density, n.imprecise),
-        )
-        marker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+        val pin = MapMarkers.labelledMeshNodePin(density, n.imprecise, n.label)
+        marker.icon = android.graphics.drawable.BitmapDrawable(map.resources, pin.bitmap)
+        // The tip of the pin, not the bottom of the bitmap: the name tag hangs
+        // below the point it marks.
+        marker.setAnchor(Marker.ANCHOR_CENTER, pin.anchorY)
+        marker.setInfoWindowAnchor(Marker.ANCHOR_CENTER, 0f)
         add(marker)
     }
 
@@ -453,6 +476,19 @@ private fun rebuildContent(
         marker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
         add(marker)
     }
+}
+
+private fun fitBox(map: MapView, b: BoundingBox, paddingPx: Int) {
+    if (map.width <= 0 || map.height <= 0) {
+        // schedule self for the next update until the map is ready
+        map.post { fitBox(map, b, paddingPx) }
+        return
+    }
+    map.zoomToBoundingBox(
+        org.osmdroid.util.BoundingBox(b.north, b.east, b.south, b.west),
+        false,
+        paddingPx,
+    )
 }
 
 private fun apply(map: MapView, state: MapState, camera: MapCamera, bottomInsetPx: Int) {
@@ -474,11 +510,7 @@ private fun apply(map: MapView, state: MapState, camera: MapCamera, bottomInsetP
             stopFollowing()
             val b = target.box
             if (bottomInsetPx <= 0) {
-                map.zoomToBoundingBox(
-                    org.osmdroid.util.BoundingBox(b.north, b.east, b.south, b.west),
-                    true,
-                    target.paddingPx,
-                )
+                fitBox(map, b, target.paddingPx)
             } else {
                 // zoomToBoundingBox only takes a uniform border, which would centre
                 // the box behind the floating card. Fit it into the band ABOVE the

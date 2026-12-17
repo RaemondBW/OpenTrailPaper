@@ -65,6 +65,15 @@ void epdc_paint() {
 // must not sleep mid-drive (shutdownDevice) can be backend-agnostic.
 void epdc_paint_wait() {}
 
+bool epdc_scan_enable(bool) { return false; }
+bool epdc_row_skip(bool) { return false; }
+bool epdc_row_skip_enabled() { return false; }
+bool epdc_scan_enabled() { return false; }
+bool epdc_scan_tune(int, int) { return false; }
+void epdc_scan_report() {}
+void epdc_clear_rects(const EpdRect*, int) {}
+void epdc_scrub_bits(const uint8_t*) {}
+
 // Already down — this backend powers the rails on and off around every paint
 // (above), which is why the deep-sleep drain the EPD_Painter port introduced was
 // never a problem here. Kept so the shutdown path can stay backend-agnostic.
@@ -72,6 +81,10 @@ void epdc_power_off_wait() {
     if (!g_ready) return;
     epd_poweroff();   // belt and braces if a future paint path forgets
 }
+
+// epd_poweroff() above already leaves the rails down and the bus idle low.
+bool epdc_power_off_verify() { return true; }
+void epdc_park_pins() {}
 
 void epdc_clear(int passes) {
     if (!g_ready) return;

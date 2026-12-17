@@ -1,8 +1,118 @@
 import SwiftUI
 
+/// Words for fixed pairing (firmware ble_server.cpp). The app can't remove the
+/// iOS bond itself, so wherever the fix needs it, the copy names the exact
+/// iOS Settings path.
+enum PairingCopy {
+    static let iosForgetSteps =
+        "On this iPhone: Settings › Bluetooth › tap \u{24D8} next to \u{201C}OpenTrailPaper\u{201D} › Forget This Device."
+    static let deviceUnpairSteps =
+        "On the device: Menu › Paired Devices › Phone › Unpair."
+    /// The device refused this phone (fixed pairing: it stays paired until
+    /// unpaired on the device). Same words on every path that ends there.
+    static let refusedSummary =
+        "This OpenTrailPaper is paired with another phone (or forgot this one). On the device: Paired Devices › Phone › Unpair, then connect again."
+
+    static func title(_ issue: BLEManager.PairingIssue) -> String {
+        switch issue {
+        case .pairedElsewhere: return "Paired with another phone"
+        case .notRecognised: return "OpenTrailPaper isn't accepting this iPhone"
+        case .pairingNotFinished: return "Pairing didn't finish"
+        }
+    }
+
+    static func message(_ issue: BLEManager.PairingIssue) -> String {
+        switch issue {
+        case .pairedElsewhere:
+            return "\(refusedSummary)\n\nThe app stops trying to connect until you tap Connect."
+        case .notRecognised:
+            return "\(refusedSummary) If you removed it in iPhone Settings › Bluetooth, that's expected.\n\nIf the device was unpaired but this iPhone still lists it: \(iosForgetSteps) Then tap Connect — the device shows a code to pair."
+        case .pairingNotFinished:
+            return "The pairing code wasn't entered (or didn't match). Tap Connect and type the 6-digit code shown on the OpenTrailPaper's screen."
+        }
+    }
+
+    static let unpairMessage =
+        "The device forgets this iPhone and opens pairing to the next phone, and the app stops connecting to it."
+    static let afterUnpairMessage =
+        "The device has forgotten this iPhone. One more step so they can pair again later: \(iosForgetSteps)"
+
+    static let forgetMessage =
+        "The app stops connecting to this device and looks for one to pair with.\n\nTo pair the device with a different phone, also unpair it on the device (Menu › Paired Devices › Phone › Unpair). To pair this iPhone again later, first remove the old pairing: \(iosForgetSteps)"
+}
+
+/// Only what the Settings tab shows of the BLE manager (see BLEScope). Every
+/// BLE publish used to re-evaluate the whole Settings body — dozens of cards,
+/// UIKit steppers and pickers — mid-scroll, which made scrolling stutter.
+struct SettingsSnapshot: Equatable {
+    var state: BLEManager.ConnState
+    var otaPhase: BLEManager.OTAPhase
+    var otaInProgress: Bool
+    var otaProgress: Double
+    var otaMessage: String?
+    var deviceFirmware: String
+    var updateAvailable: Bool
+    var battery: Int
+    var pairedDeviceId: UUID?
+    var pairedDeviceName: String?
+    var bluetoothPermission: PermissionState
+    var bluetoothPoweredOn: Bool
+    var locationPermission: PermissionState
+    var settingsCache: DeviceSettingsCache
+    var settingsSyncNote: String?
+    var ftpWatts: Int, tzMinutes: Int, backlight: Int
+    var clock24h: Bool, usbDrive: Bool
+    var wheelCircMm: Int?
+    var sensors: [BikeSensor]
+    var deviceTiles: Int
+    var logFileURL: URL?
+    var deviceLogs: [LogFile]
+    var loadingLogs: Bool
+    var downloadingLog: Bool
+    var downloadingName: String?
+    var downloadProgress: Double
+    var queuedDownloads: [String]
+    var unpairNeedsIOSForget: Bool
+
+    @MainActor init(_ b: BLEManager) {
+        state = b.state; otaPhase = b.otaPhase; otaInProgress = b.otaInProgress
+        otaProgress = b.otaProgress; otaMessage = b.otaMessage
+        deviceFirmware = b.deviceFirmware; updateAvailable = b.updateAvailable
+        battery = b.status.battery
+        pairedDeviceId = b.pairedDeviceId; pairedDeviceName = b.pairedDeviceName
+        bluetoothPermission = b.bluetoothPermission; bluetoothPoweredOn = b.bluetoothPoweredOn
+        locationPermission = b.locationPermission
+        settingsCache = b.settingsCache; settingsSyncNote = b.settingsSyncNote
+        ftpWatts = b.ftpWatts; tzMinutes = b.tzMinutes; backlight = b.backlight
+        clock24h = b.clock24h; usbDrive = b.usbDrive; wheelCircMm = b.wheelCircMm
+        sensors = b.sensors; deviceTiles = b.deviceTileIds.count
+        logFileURL = b.logFileURL; deviceLogs = b.deviceLogs; loadingLogs = b.loadingLogs
+        downloadingLog = b.downloadingLog
+        // Ride downloads tick progress too; only a log's matters here.
+        downloadingName = b.downloadingLog ? b.downloadingName : nil
+        downloadProgress = b.downloadingLog ? b.downloadProgress : 0
+        queuedDownloads = b.queuedDownloads
+        unpairNeedsIOSForget = b.unpairNeedsIOSForget
+    }
+}
+
+/// The Settings tab: hands SettingsView the manager without observing it, so
+/// the tab's redraws come from its BLEScope alone.
+struct SettingsTab: View {
+    @EnvironmentObject private var ble: BLEManager
+    var body: some View { SettingsView(ble: ble).equatable() }
+}
+
 // Edit device settings (FTP, timezone) and push them over BLE.
-struct SettingsView: View {
-    @EnvironmentObject var ble: BLEManager
+struct SettingsView: View, Equatable {
+    @StateObject private var scope: BLEScope<SettingsSnapshot>
+    private var ble: BLEManager { scope.ble }
+
+    init(ble: BLEManager) { _scope = StateObject(wrappedValue: BLEScope(ble, SettingsSnapshot.init)) }
+
+    /// Same manager, same view: the parent's re-evaluations (every BLE
+    /// publish) stop here.
+    nonisolated static func == (a: SettingsView, b: SettingsView) -> Bool { true }
     @ObservedObject private var release = FirmwareRelease.shared
     @EnvironmentObject var appState: AppState
     @AppStorage(UnitPref.key) private var useMiles = false
@@ -10,112 +120,51 @@ struct SettingsView: View {
     @State private var notesExpanded = false
     @State private var showSensors = false
     @State private var showMaps = false
+    @State private var confirmForget = false
+    // The rim last chosen for the wheel size: the device keeps only the
+    // circumference, which two rims can share.
+    @AppStorage("wheelRimBsd") private var wheelRimBsd = WheelSize.defaultRim
 
     var body: some View {
+        let _ = PerfMonitor.body("Settings")
         NavigationStack {
+            VStack(spacing: 0) {
+            // The sync state lives in the header, one line whose text changes
+            // in place. As a hint at the top of the list it appeared on every
+            // edit ("Syncing…") and vanished on the device's echo, shoving the
+            // whole page down and back up each time a setting changed.
+            ScreenHeader(title: "Settings") {
+                HStack(spacing: 6) {
+                    Image(systemName: ble.hasPendingSync ? "arrow.triangle.2.circlepath" : "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                    Text(syncLine)
+                        .font(BarlowFont.text(11, .bold)).tracking(1.5)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                }
+                .foregroundStyle(Palette.ink)
+                .accessibilityElement(children: .combine)
+            } trailing: { EmptyView() }
+            ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 14) {
-                    HStack {
-                        Text("Settings").font(TypeScale.screenTitle)
-                            .foregroundStyle(Palette.ink)
-                        Spacer()
+                    if let note = ble.settingsSyncNote {
+                        Text(note).font(BarlowFont.text(12)).foregroundStyle(Palette.muted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(.top, 8)
+                    pairedDeviceCard
                     // Keep the firmware card visible through the reboot/disconnect
                     // of an in-progress (or just-finished) update so its status
                     // doesn't vanish.
                     if ble.state == .connected || ble.otaInProgress
                         || ble.otaPhase == .failed || ble.otaPhase == .done { firmwareCard }
-                    if ble.state == .connected { sensorsCard }
-                    // Not gated on the connection, unlike sensors: picking an
-                    // area and fetching OSM works offline, and MapsView only
-                    // needs the link for the upload itself. It was reachable
-                    // with no connection from the Route page too, so gating it
-                    // here would be a quiet regression.
-                    mapsCard
+                    if ble.state != .connected { connectOnlyCard }
                     SyncAccountsCard()
-                    Card {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Units").trackedLabel()
-                            Picker("Units", selection: Binding(
-                                get: { useMiles },
-                                set: { ble.setUseMiles($0) })) {
-                                Text("Metric (km)").tag(false)
-                                Text("Standard (mi)").tag(true)
-                            }
-                            .pickerStyle(.segmented)
-                        }
+                    deviceSection
+                    if ble.state == .connected, let mm = ble.wheelCircMm {
+                        wheelCard(mm)
                     }
 
-                    if ble.state == .connected {
-                        Card {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Clock").trackedLabel()
-                                Picker("Clock", selection: Binding(
-                                    get: { ble.clock24h },
-                                    set: { ble.setClock24h($0) })) {
-                                    Text("24-hour").tag(true)
-                                    Text("12-hour").tag(false)
-                                }
-                                .pickerStyle(.segmented)
-                            }
-                        }
-
-                        Card {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Toggle(isOn: Binding(get: { ble.usbDrive },
-                                                     set: { ble.setUsbDrive($0) })) {
-                                    Text("USB drive").trackedLabel()
-                                }
-                                Text(ble.usbDrive
-                                     ? "The SD mounts on a computer when plugged in. Turn off to keep the SD with the device (record/maps keep working while plugged in for power or serial)."
-                                     : "The SD stays with the device when plugged in. Turn on to copy maps, firmware, or logs from a computer.")
-                                    .font(.system(size: 12)).foregroundStyle(Palette.muted)
-                            }
-                        }
-                    }
-
-                    Card {
-                        Stepper(value: Binding(get: { ble.ftpWatts },
-                                               set: { ble.setFtp($0) }),
-                                in: 50...500, step: 5) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("FTP").trackedLabel()
-                                Text("\(ble.ftpWatts) W")
-                                    .font(TypeScale.value(30))
-                                    .foregroundStyle(Palette.ink)
-                            }
-                        }
-                    }
-
-                    Card {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Timezone").trackedLabel()
-                            Text(tzLabel)
-                                .font(TypeScale.value(30))
-                                .foregroundStyle(Palette.ink)
-                            Stepper("Offset", value: Binding(get: { ble.tzMinutes },
-                                                             set: { ble.setTz($0) }),
-                                    in: -12*60...14*60, step: 30)
-                                .labelsHidden()
-                        }
-                    }
-
-                    Card {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Backlight").trackedLabel()
-                            Picker("Backlight", selection: Binding(
-                                get: { ble.backlight },
-                                set: { ble.setBacklight($0) })) {
-                                Text("Off").tag(0)
-                                Text("Low").tag(1)
-                                Text("Med").tag(2)
-                                Text("Bright").tag(3)
-                            }
-                            .pickerStyle(.segmented)
-                        }
-                    }
-                    .disabled(ble.state != .connected)
+                    AlbumArtLookupCard(art: ble.albumArt)
 
                     if ble.state == .connected { diagnosticsCard }
 
@@ -124,7 +173,10 @@ struct SettingsView: View {
 
                     Text(ble.state == .connected
                          ? "Settings sync automatically with your OpenTrailPaper, both ways."
-                         : "Connect to sync settings with your OpenTrailPaper.")
+                         : ble.settingsCache.device == nil
+                         ? "Changes you make here are sent to your OpenTrailPaper when it first connects."
+                         : "Showing your OpenTrailPaper's settings from the last connection. Changes sync when it reconnects.")
+                        .multilineTextAlignment(.center)
                         .font(.system(size: 13))
                         .foregroundStyle(Palette.muted)
                         .frame(maxWidth: .infinity, alignment: .center)
@@ -132,40 +184,248 @@ struct SettingsView: View {
                 }
                 .padding(16)
             }
+            // Screenshot hook, alongside -tab-*/-demo-* in BikeGPSCompanionApp:
+            // scrolls down to the segmented pickers, toggle and steppers so
+            // they can be captured (simctl can't scroll).
+            .onAppear {
+                if ProcessInfo.processInfo.arguments.contains("-settings-controls") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        proxy.scrollTo("units", anchor: .top)
+                    }
+                }
+                // Layout-stability check: flip the clock format a few seconds
+                // in, so frames before and after can be compared.
+                if ProcessInfo.processInfo.arguments.contains("-settings-flip") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                        ble.setClock24h(!ble.clock24h)
+                        ble.setBacklight((ble.backlight + 1) % 4)
+                    }
+                }
+            }
+            }
+            }
             .background(Palette.paper.ignoresSafeArea())
             .navigationBarHidden(true)
-            .sheet(item: $ble.logFileURL) { url in DiagnosticsView(url: url) }
+            .sheet(item: Binding(get: { ble.logFileURL }, set: { ble.logFileURL = $0 })) { url in
+                DiagnosticsView(url: url)
+            }
             .sheet(isPresented: $showSensors) { SensorsView() }
             .sheet(isPresented: $showMaps) { MapsView() }
+            .onAppear {
+                // Screenshot hook: open the maps screen straight away.
+                if ble.isDemoMaps { showMaps = true }
+            }
         }
     }
 
-    @ViewBuilder private var mapsCard: some View {
-        Button { showMaps = true } label: {
-            Card {
-                HStack(spacing: 12) {
-                    Image(systemName: "map")
-                        .font(.system(size: 20, weight: .semibold)).foregroundStyle(Palette.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Maps").trackedLabel()
-                        Text(mapsSummary)
-                            .font(BarlowFont.text(15, .semibold)).foregroundStyle(Palette.ink)
+    // The device: name, firmware and battery, an inverted CONNECTED chip —
+    // and, fixed pairing being what it is, the way out.
+    @ViewBuilder private var pairedDeviceCard: some View {
+        let connected = ble.state == .connected
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                DeviceGlyph().frame(width: 40, height: 56).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text((ble.pairedDeviceName ?? "OpenTrailPaper").uppercased())
+                        .font(BarlowFont.text(15, .bold)).tracking(2)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                    Text(deviceDetail).font(BarlowFont.text(13))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(Palette.ink)
+                Spacer(minLength: 4)
+                Tag(text: connected ? "Connected" : ble.pairedDeviceId == nil ? "No device" : "Offline",
+                    inverted: connected)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .accessibilityElement(children: .combine)
+            GroupedDivider()
+            VStack(alignment: .leading, spacing: 8) {
+                if ble.pairedDeviceId != nil {
+                    Text("The app only connects to this device, and the device only accepts this iPhone until it is unpaired on the device (Menu › Paired Devices › Phone).")
+                        .font(BarlowFont.text(12)).foregroundStyle(Palette.muted)
+                    Button(role: .destructive) { confirmForget = true } label: {
+                        Text((connected ? "Unpair This Device" : "Forget This Device").uppercased())
+                            .font(BarlowFont.text(12, .bold)).tracking(1.5)
+                            .foregroundStyle(Palette.ink)
+                            .frame(minHeight: 32)
                     }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.muted)
+                    .buttonStyle(.plain)
+                } else {
+                    Text(connected
+                         ? "Pairing with this OpenTrailPaper…"
+                         : "No device yet. Turn your OpenTrailPaper on nearby — the first one that isn't paired with another phone connects. Type the 6-digit code from its screen into the iPhone's pairing prompt.")
+                        .font(BarlowFont.text(12)).foregroundStyle(Palette.muted)
                 }
             }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .einkBorder()
+        .confirmationDialog(ble.state == .connected ? "Unpair this OpenTrailPaper?"
+                                                    : "Forget this OpenTrailPaper?",
+                            isPresented: $confirmForget, titleVisibility: .visible) {
+            if ble.state == .connected {
+                Button("Unpair", role: .destructive) { ble.unpairDevice() }
+            } else {
+                Button("Forget Device", role: .destructive) { ble.forgetDevice() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(ble.state == .connected ? PairingCopy.unpairMessage : PairingCopy.forgetMessage)
+        }
+        .alert("Unpaired", isPresented: Binding(get: { ble.unpairNeedsIOSForget },
+                                                set: { ble.unpairNeedsIOSForget = $0 })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(PairingCopy.afterUnpairMessage)
+        }
+    }
+
+    /// Device settings stay editable offline (cached per device, synced on
+    /// the next connect); this says which state they are in.
+    private var syncLine: String {
+        let connected = ble.state == .connected
+        if ble.hasPendingSync { return connected ? "SYNCING WITH DEVICE…" : "WILL SYNC WHEN CONNECTED" }
+        return connected ? "IN SYNC WITH DEVICE" : "OFFLINE · CHANGES SYNC ON CONNECT"
+    }
+
+    private var deviceDetail: String {
+        if ble.state == .connected {
+            let fw = ble.deviceFirmware.isEmpty ? "" : "Firmware \(ble.deviceFirmware) · "
+            return fw + "battery \(ble.status.battery)%"
+        }
+        return ble.pairedDeviceId == nil ? "Not paired" : "Not connected"
+    }
+
+    /// DEVICE: the head unit's own settings as one bordered list, binary ones
+    /// as two-segment switches.
+    private var deviceSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SettingsSectionHeader(title: "Device")
+            GroupedRows {
+                settingRow("Units") {
+                    SegmentedSwitch(options: [("km", false), ("mi", true)],
+                                    selection: Binding(get: { useMiles }, set: { ble.setUseMiles($0) }),
+                                    accessibilityName: "Units")
+                }
+                .id("units")
+                // Shown offline too; hidden only for firmware known to lack them.
+                if ble.supportsSetting(.clock24h) {
+                    GroupedDivider()
+                    settingRow("Clock") {
+                        SegmentedSwitch(options: [("24h", true), ("12h", false)],
+                                        selection: Binding(get: { ble.clock24h }, set: { ble.setClock24h($0) }),
+                                        accessibilityName: "Clock")
+                    }
+                }
+                GroupedDivider()
+                settingRow("Backlight") {
+                    SegmentedSwitch(options: [("Off", 0), ("Lo", 1), ("Med", 2), ("Max", 3)],
+                                    selection: Binding(get: { ble.backlight }, set: { ble.setBacklight($0) }),
+                                    accessibilityName: "Backlight")
+                }
+                if ble.supportsSetting(.usbDrive) {
+                    GroupedDivider()
+                    VStack(alignment: .leading, spacing: 4) {
+                        settingRow("USB drive", padded: false) {
+                            SegmentedSwitch(options: [("On", true), ("Off", false)],
+                                            selection: Binding(get: { ble.usbDrive }, set: { ble.setUsbDrive($0) }),
+                                            accessibilityName: "USB drive")
+                        }
+                        Text(ble.usbDrive
+                             ? "The SD mounts on a computer when plugged in. Turn off to keep the SD with the device (record/maps keep working while plugged in for power or serial)."
+                             : "The SD stays with the device when plugged in. Turn on to copy maps, firmware, or logs from a computer.")
+                            .font(BarlowFont.text(12)).foregroundStyle(Palette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                }
+                GroupedDivider()
+                settingRow("FTP") {
+                    HStack(spacing: 10) {
+                        Text("\(ble.ftpWatts) W").font(DisplayFont.anton(22))
+                        Stepper("FTP", value: Binding(get: { ble.ftpWatts }, set: { ble.setFtp($0) }),
+                                in: 50...500, step: 5)
+                            .labelsHidden()
+                    }
+                }
+                GroupedDivider()
+                settingRow("Timezone") {
+                    HStack(spacing: 10) {
+                        Text(tzLabel).font(DisplayFont.anton(22))
+                        Stepper("Timezone offset", value: Binding(get: { ble.tzMinutes }, set: { ble.setTz($0) }),
+                                in: -12*60...14*60, step: 30)
+                            .labelsHidden()
+                    }
+                }
+                if ble.state == .connected {
+                    GroupedDivider()
+                    linkRow("Sensors", sensorShort) { showSensors = true }
+                }
+                GroupedDivider()
+                linkRow("Maps on SD card", mapsShort) { showMaps = true }
+            }
+        }
+    }
+
+    private func settingRow<C: View>(_ title: String, padded: Bool = true,
+                                     @ViewBuilder control: () -> C) -> some View {
+        HStack(spacing: 10) {
+            Text(title).font(BarlowFont.text(15, .bold)).foregroundStyle(Palette.ink)
+            Spacer(minLength: 8)
+            control().fixedSize()
+        }
+        .padding(.horizontal, padded ? 12 : 0).padding(.vertical, padded ? 10 : 0)
+        .frame(minHeight: padded ? 50 : 0)
+    }
+
+    private func linkRow(_ title: String, _ detail: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Text(title).font(BarlowFont.text(15, .bold))
+                Spacer(minLength: 8)
+                Text(detail + " ›").font(BarlowFont.text(13, .semibold)).lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(Palette.ink)
+            .padding(.horizontal, 12).frame(minHeight: 50)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    // deviceTileIds is cached in UserDefaults, so this still reads correctly
-    // while disconnected rather than claiming the device holds nothing.
-    private var mapsSummary: String {
+    private var sensorShort: String {
+        let connected = ble.sensors.filter { $0.connected }
+        if !connected.isEmpty { return connected.map(\.name).joined(separator: " · ") }
+        let paired = ble.sensors.filter { $0.paired }
+        return paired.isEmpty ? "Scan & pair" : "\(paired.count) saved"
+    }
+
+    private var mapsShort: String {
         let n = ble.deviceTileIds.count
-        if n == 0 { return "Download map areas to your device" }
-        return "\(n) area\(n == 1 ? "" : "s") on device"
+        return n == 0 ? "Download" : "\(n) area\(n == 1 ? "" : "s")"
+    }
+
+    /// What needs the device's live answer and so waits for a connection:
+    /// sensor scan/pairing, firmware updates and logs. (Mesh/LoRa lives on its
+    /// own tab and says the same there.)
+    @ViewBuilder private var connectOnlyCard: some View {
+        Card {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "antenna.radiowaves.left.and.right.slash")
+                    .font(.system(size: 18, weight: .semibold)).foregroundStyle(Palette.faint)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Connect to your OpenTrailPaper").font(BarlowFont.text(15, .semibold))
+                        .foregroundStyle(Palette.ink)
+                    Text("for sensors, firmware updates and diagnostic logs. The settings below work offline and sync when it connects.")
+                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+        }
     }
 
     /// Permissions, and how to fix the ones that are missing.
@@ -230,7 +490,7 @@ struct SettingsView: View {
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background(state.isGranted ? Palette.good : Palette.accent)
                         .foregroundStyle(.white)
-                        .clipShape(Capsule())
+                        .clipShape(Rectangle())
                 }
                 Text(state.isGranted ? granted : missing)
                     .font(.system(size: 12)).foregroundStyle(Palette.muted)
@@ -278,36 +538,6 @@ struct SettingsView: View {
             }
         }
         .buttonStyle(.plain)
-    }
-
-    @ViewBuilder private var sensorsCard: some View {
-        Button { showSensors = true } label: {
-            Card {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Sensors").trackedLabel()
-                        Text(sensorSummary)
-                            .font(BarlowFont.text(15, .semibold)).foregroundStyle(Palette.ink)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.muted)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var sensorSummary: String {
-        let connected = ble.sensors.filter { $0.connected }
-        if !connected.isEmpty {
-            return connected.map { $0.name }.joined(separator: ", ") + " connected"
-        }
-        let paired = ble.sensors.filter { $0.paired }
-        if !paired.isEmpty {
-            return "\(paired.count) saved · none connected"
-        }
-        return "Scan & pair heart rate, power, cadence, radar"
     }
 
     @ViewBuilder private var diagnosticsCard: some View {
@@ -388,6 +618,50 @@ struct SettingsView: View {
         bytes >= 1024 ? "\(bytes / 1024) KB" : "\(bytes) B"
     }
 
+    // Speed sensor wheel size, worked out from the rim and the tyre width
+    // (WheelSize.circumference); the device stores the result in mm. A size no
+    // rim and tyre gives (set over serial) shows as custom until one is chosen.
+    private func wheelCard(_ mm: Int) -> some View {
+        let decoded = WheelSize.decode(mm, preferredRim: wheelRimBsd)
+        let rim = WheelSize.rim(decoded?.rim ?? wheelRimBsd)
+        let tyre = decoded?.tyre ?? min(max(Int((Double(mm) / .pi - Double(rim.bsd)) / 2 + 0.5),
+                                            WheelSize.minTyreMm), WheelSize.maxTyreMm)
+        func set(_ bsd: Int, _ width: Int) {
+            wheelRimBsd = bsd
+            let w = min(max(width, WheelSize.minTyreMm), WheelSize.maxTyreMm)
+            ble.setWheelCircMm(WheelSize.circumference(rim: bsd, tyreMm: w))
+        }
+        return Card {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Wheel size").trackedLabel()
+                HStack {
+                    Text("Rim").font(.system(size: 15)).foregroundStyle(Palette.ink)
+                    Spacer()
+                    Menu {
+                        ForEach(WheelSize.rims, id: \.bsd) { r in
+                            Button("\(r.name) · \(r.bsd) mm bead seat") { set(r.bsd, tyre) }
+                        }
+                    } label: {
+                        Text(rim.name).font(.system(size: 15, weight: .semibold))
+                    }
+                }
+                Stepper(value: Binding(get: { tyre }, set: { set(rim.bsd, $0) }),
+                        in: WheelSize.minTyreMm...WheelSize.maxTyreMm, step: 1) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Tyre width").trackedLabel()
+                        Text(WheelSize.tyreLabel(tyre))
+                            .font(TypeScale.value(30))
+                            .foregroundStyle(Palette.ink)
+                    }
+                }
+                Text(decoded == nil
+                     ? "Custom size on the device: \(mm) mm. Choose a rim or width to replace it."
+                     : "Wheel circumference ≈ \(mm) mm. A Bluetooth speed sensor counts wheel turns × this.")
+                    .font(.system(size: 12)).foregroundStyle(Palette.muted)
+            }
+        }
+    }
+
     private var tzLabel: String {
         let h = ble.tzMinutes / 60, m = abs(ble.tzMinutes % 60)
         return m == 0 ? String(format: "UTC%+d", h)
@@ -416,7 +690,20 @@ struct SettingsView: View {
     @ViewBuilder private var firmwareCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Firmware").trackedLabel()
+                HStack {
+                    Text("Firmware").trackedLabel()
+                    Spacer()
+                    SegmentedSwitch(options: [("Stable", FirmwareRelease.Channel.stable),
+                                              ("Nightly", FirmwareRelease.Channel.nightly)],
+                                    selection: Binding(get: { release.channel },
+                                                       set: { release.setChannel($0) }),
+                                    accessibilityName: "Firmware channel")
+                }
+                if release.channel == .nightly {
+                    Text("Nightly builds have the newest changes as soon as they're made, with less testing than a stable release. Switch back to Stable any time to reinstall it.")
+                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Device: \(ble.deviceFirmware.isEmpty ? "…" : ble.deviceFirmware)")
@@ -425,7 +712,7 @@ struct SettingsView: View {
                         // the installed app — shipping firmware no longer means
                         // shipping an app build.
                         if let r = release.latest {
-                            Text("Latest: \(r.tag)")
+                            Text("\(release.channel == .nightly ? "Nightly" : "Stable"): \(r.tag)")
                                 .font(.system(size: 12)).foregroundStyle(Palette.muted)
                         } else if release.checking {
                             Text("Checking GitHub…")
@@ -441,7 +728,7 @@ struct SettingsView: View {
                             .font(.system(size: 11, weight: .bold))
                             .padding(.horizontal, 8).padding(.vertical, 4)
                             .background(Palette.accent).foregroundStyle(.white)
-                            .clipShape(Capsule())
+                            .clipShape(Rectangle())
                     }
                 }
 
@@ -487,7 +774,7 @@ struct SettingsView: View {
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Palette.paper,
-                                        in: RoundedRectangle(cornerRadius: 8))
+                                        in: Rectangle())
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -586,6 +873,93 @@ struct SettingsView: View {
             return "The device restarts to install (~30 s) and reconnects on its own. Keep it powered on and close."
         default:
             return ""
+        }
+    }
+}
+
+// Speed-sensor wheel size from rim and tyre: circumference = π × (rim bead
+// seat diameter + 2 × tyre width), the tyre's height taken as its width. Within
+// about 0.5% of a measured roll-out for road and MTB tyres. The device only
+// stores the mm; limits match the firmware's wheel_speed::kMinCircMm..kMaxCircMm.
+// Twin of WheelSize in the Android app's ble/Models.kt.
+enum WheelSize {
+    static let defaultMm = 2105
+    static let minMm = 800
+    static let maxMm = 3500
+    static let minTyreMm = 18
+    static let maxTyreMm = 120
+    static let defaultRim = 622
+
+    /// A rim by its ISO bead seat diameter (mm).
+    struct Rim { let bsd: Int; let name: String }
+    static let rims: [Rim] = [
+        .init(bsd: 622, name: "700c / 29\""),
+        .init(bsd: 584, name: "650b / 27.5\""),
+        .init(bsd: 571, name: "650c"),
+        .init(bsd: 559, name: "26\""),
+        .init(bsd: 507, name: "24\""),
+        .init(bsd: 406, name: "20\""),
+        .init(bsd: 349, name: "16\" (Brompton)"),
+    ]
+
+    static func rim(_ bsd: Int) -> Rim { rims.first { $0.bsd == bsd } ?? rims[0] }
+
+    static func circumference(rim bsd: Int, tyreMm: Int) -> Int {
+        min(max(Int((Double.pi * Double(bsd + 2 * tyreMm)).rounded()), minMm), maxMm)
+    }
+
+    /// The rim and tyre width that give exactly `mm`, trying `preferredRim`
+    /// first (650b × 47 and 700c × 28 are the same wheel). nil when no
+    /// combination does: a size set over serial or by an older app.
+    static func decode(_ mm: Int, preferredRim: Int) -> (rim: Int, tyre: Int)? {
+        for r in [rim(preferredRim)] + rims {
+            let tyre = Int(((Double(mm) / .pi - Double(r.bsd)) / 2).rounded())
+            if (minTyreMm...maxTyreMm).contains(tyre), circumference(rim: r.bsd, tyreMm: tyre) == mm {
+                return (r.bsd, tyre)
+            }
+        }
+        return nil
+    }
+
+    /// "28 mm", or "56 mm · 2.2\"" for tyres sized in inches.
+    static func tyreLabel(_ mm: Int) -> String {
+        mm >= 45 ? String(format: "%d mm · %.1f\"", mm, Double(mm) / 25.4) : "\(mm) mm"
+    }
+}
+
+/// The online cover lookup, where a rider looks for it. Also on the dashboard
+/// editor's music page, next to the Music app permission.
+private struct AlbumArtLookupCard: View {
+    @ObservedObject var art: AlbumArtFeeder
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Album art").trackedLabel()
+                Toggle("Look up album art online", isOn: $art.onlineLookup)
+                Text("For Spotify and other players, finds the cover in Apple's iTunes catalogue. This sends the playing song's title, artist and album to Apple.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Palette.muted)
+            }
+        }
+    }
+}
+
+/// The head unit, drawn the way the mockup draws it: a tall frame, a screen,
+/// a key.
+private struct DeviceGlyph: View {
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width, h = g.size.height
+            ZStack(alignment: .topLeading) {
+                Rectangle().strokeBorder(Palette.ink, lineWidth: 3)
+                Rectangle().strokeBorder(Palette.ink, lineWidth: 1.5)
+                    .frame(width: w * 0.65, height: h * 0.54)
+                    .offset(x: w * 0.175, y: h * 0.14)
+                Rectangle().fill(Palette.ink)
+                    .frame(width: w * 0.3, height: h * 0.125)
+                    .offset(x: w * 0.175, y: h * 0.75)
+            }
         }
     }
 }

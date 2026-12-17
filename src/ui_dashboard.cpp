@@ -6,6 +6,7 @@
 #include <Update.h>
 #include <Wire.h>
 #include "epd_compat.h"
+#include "map_base_cache.h"
 #include <TouchDrvGT911.hpp>
 
 #include "config.h"
@@ -39,6 +40,7 @@
 #include "ble_server.h"
 #include "routes.h"
 #include "settings.h"
+#include "speed_source.h"
 #include "aux_sensors.h"
 #include "diag.h"
 #include "crash_report.h"
@@ -46,6 +48,8 @@
 #include "smooth_epd.h"
 #include "power_mgmt.h"
 #include "dash_config.h"
+#include "stopwatch.h"
+#include "segments.h"
 
 namespace {
 
@@ -61,7 +65,8 @@ size_t fbSize = 0;
 
 enum Screen { SCREEN_DASH, SCREEN_MAP, SCREEN_SUMMARY, SCREEN_MENU,
               SCREEN_SENSORS, SCREEN_ROUTES, SCREEN_HISTORY,
-              SCREEN_SETTINGS, SCREEN_GPSDEBUG, SCREEN_DIRECTIONS };
+              SCREEN_SETTINGS, SCREEN_GPSDEBUG, SCREEN_DIRECTIONS,
+              SCREEN_MAPLAYERS };
 Screen screen = SCREEN_DASH;
 // Which cycle slot the rider is on (indexes dash_config::pages, which now
 // includes the MAP as a movable page). Deliberately NOT reset by navigation:
@@ -96,12 +101,91 @@ bool mapFullPass = false;
 // from the tap until a COMPLETE map frame has been drawn.
 int zoomHeld = 0;
 bool mapTrackUp = false;
+float mapTestHeading = -1.0f;   // console `heading`: stands in for the real one
+
+MapBaseCache mapCache;
+bool mapCacheOn = true;
+bool mapCacheAllocated = false;
+MapBaseKey mapViewKey;              // the view on screen
+uint32_t mapStillSince = 0;         // when it last moved
+uint32_t mapPrerenderNotBefore = 0;
+uint32_t mapCacheHits = 0, mapCacheMisses = 0, mapPrerenders = 0, mapPrerendersCut = 0;
+// How long the view must hold before the zooms either side are worth rendering. While
+// riding it never gets here, which is the point: those frames would go unused.
+constexpr uint32_t kMapStillMs = 3000;
+constexpr uint32_t kMapPrerenderRetryMs = 5000;
+// A cached layer is four things, one after the other. The base layer's pixels at one
+// bit each: it is pure black and white, and PSRAM spent here comes straight out of the
+// tile cache, which is what wide views live on. What the tile pass found, so a frame
+// that skips it still reports the same map. Its POIs, which go on top of the base but
+// come out of that pass too. Where its water is. And its street names, placed: the
+// features they are placed against come out of the tile pass as well.
+constexpr int kMapCachePois = 512;
+struct MapLayerFacts {
+    int32_t poiCount, features, tilePolys, projectedTiles, wantedTiles, parks, waters,
+        names, labels;
+    decltype(MapScreenData::clsCount) classes;
+};
+const uint8_t* mapFrameBase = nullptr;   // this frame's cached layer, if it has one
+const uint8_t* mapFrameWater = nullptr;  // and where its water is, for a zoom's scrub
+uint8_t* mapPrerenderFb = nullptr;       // a full framebuffer to prerender into
+uint8_t* mapLayerBeingKept = nullptr;
 
 // The workout page's ALL BLOCKS list: open/closed and which page of eight
 // rows is showing. UI state, not workout state — closing it changes nothing
 // about the session.
 bool workoutAllOpen = false;
 int workoutListPage = 0;
+
+// The STOPWATCH page's clock and laps. Lives here, not with the page: it is
+// time stamps, so it keeps counting while the rider is on any other screen,
+// and only this task touches it (taps, the render, the auto-sleep check).
+// Static storage, ~400 bytes for the 99 lap marks.
+Stopwatch stopwatch;
+
+// Live Strava segments: the starred set (adopted from segments:: when the app
+// syncs a new one) and the matcher timing efforts against it. Fed each fix
+// below, whatever page is up — an effort is timed even off the SEGMENT page.
+// Only this task touches either.
+seg::SegmentDb segDb;
+seg::Matcher segMatcher;
+// Where the panel was before an effort switched it to the SEGMENT page, so
+// the result lapsing puts the rider back. -1 = we didn't switch.
+int segReturnPage = -1;
+bool segReturnMap = false;
+// Which of the relevant segments (Matcher::list) the page shows, by segment
+// index; -1 = the first. A new effort selects itself; one that drops out of
+// the list (its result lapsed) falls back to the first.
+int segSel = -1;
+
+// The view the SEGMENT page shows: the selected segment, with its place in
+// the list for the page's arrows. `list`/`n` get the list itself.
+void segSelectedView(uint32_t now, seg::View& v, int* list, int& n) {
+    n = segMatcher.list(now, list, seg::MAX_LIST);
+    int pos = -1;
+    for (int i = 0; i < n; ++i) if (list[i] == segSel) pos = i;
+    if (pos < 0) {
+        pos = n > 0 ? 0 : -1;
+        segSel = n > 0 ? list[0] : -1;
+    }
+    segMatcher.view(now, segSel, v);
+    v.listPos = pos + 1;
+    v.listCount = n;
+}
+
+int segmentSlot() {
+    for (int i = 0; i < dash_config::pageCount(); ++i)
+        if (dash_config::page(i).kind == DP_SEGMENT) return i;
+    return -1;
+}
+
+// The picker (WORKOUT page, nothing loaded): which page of rows, and the
+// page last drawn — taps resolve against what the rider SAW, not a list that
+// may have rescanned since. In PSRAM: ~1.3 KB this task's stack shouldn't
+// carry. The list itself is workout_service's; it never reads SD here.
+int workoutPickIdx = 0;
+WorkoutPickPage* workoutPick = nullptr;
+bool workoutPickShown = false;   // last frame was the picker
 
 // Serial test hooks: drive the UI over the CDC serial port to profile the map
 // without physical taps. Toggle timing logs with 't'; single-char commands
@@ -119,7 +203,30 @@ const EpdRect kNavBanner = {0, ui::STATUS_H, 540, 138};
 // overlay leaving the glass needs its ghost cleared.
 void drawNavBanner(uint8_t* fb, float onlyWithinM = 0);
 void drawPauseBanner(const RideState& s, uint8_t* fb);
+void drawMeshNotice(uint8_t* fb);
 bool bandDrawnThisFrame = false;
+
+// The private-channel message popup (mesh_service::latestNotice). Up from
+// arrival for MESH_NOTICE_MS, or until tapped; noticeSeq is the last one
+// shown, so each message pops up once.
+mesh_service::Notice notice;
+uint32_t noticeSeq = 0;
+bool noticeUp = false;
+uint32_t noticeUntilMs = 0;
+// A turn this close keeps the band: the message can wait ten seconds, the
+// turn cannot.
+constexpr float kNoticeYieldsToTurnM = 200.0f;
+bool meshNoticeShown() {
+    if (!noticeUp) return false;
+    if (routes::navActive()) {
+        char instr[routes::MANEUVER_TEXT];
+        float dist = 0;
+        if (routes::nextTurn(instr, sizeof(instr), dist) &&
+            dist <= kNoticeYieldsToTurnM)
+            return false;
+    }
+    return true;
+}
 void buildMapScreenData(const RideState& s, MapScreenData& map,
                         bool finalFrame = false);
 
@@ -165,8 +272,14 @@ inline void IRAM_ATTR uiWakeFromIsr() {
 void IRAM_ATTR onTouchIrq() { touchIrq = true; uiWakeFromIsr(); }
 void IRAM_ATTR onBoardBtnIrq() { boardBtnIrq = true; uiWakeFromIsr(); }
 
-// Power/shutdown dialog overlay (opened by holding BOOT 1.5 s).
+// Bottom-sheet overlay. Named for its first user, the power/shutdown dialog
+// (opened by holding BOOT 1.5 s); the unpair-phone confirmation (Settings >
+// PHONE) is the same modal with different words, so it shares every bit of
+// the overlay plumbing — tap routing, Home-key dismissal, holding still, the
+// scrub on close — and only sheetKind says which words to draw.
 bool powerOverlay = false;
+enum SheetKind { SHEET_POWER, SHEET_UNPAIR };
+SheetKind sheetKind = SHEET_POWER;
 
 // Backlight: 4 levels cycled by the GPIO48 button.
 // Off / Low / Med / Bright. Low is deliberately very dim — it is for reading the
@@ -176,7 +289,108 @@ const uint8_t kBacklightPWM[4] = {0, 12, 90, 230};
 void applyBacklight(int level) {
     if (level < 0) level = 0;
     if (level > 3) level = 3;
-    analogWrite(BOARD_BL_EN, kBacklightPWM[level]);
+    // Belt and braces: a pad hold left over from shutdownDevice() freezes the
+    // pin and silently swallows every duty write (main.cpp also releases it).
+    gpio_hold_dis((gpio_num_t)BOARD_BL_EN);
+    if (level > 0) {
+        // Keep the LEDC clock and the pad's PWM function alive through
+        // automatic light sleep while lit; released again when turned off so
+        // the dark device keeps its full light-sleep savings.
+        power_mgmt::frontlightHold(true);
+        gpio_sleep_sel_dis((gpio_num_t)BOARD_BL_EN);
+        analogWrite(BOARD_BL_EN, kBacklightPWM[level]);
+    } else {
+        analogWrite(BOARD_BL_EN, 0);
+        gpio_sleep_sel_en((gpio_num_t)BOARD_BL_EN);
+        power_mgmt::frontlightHold(false);
+    }
+}
+
+namespace {
+// Mean of a few gauge current samples (mA, negative = discharging). The gauge
+// averages over ~1 s itself; three of them steady it against the CPU's noise.
+int avgBatteryMa() {
+    int sum = 0, n = 0;
+    for (int i = 0; i < 3; ++i) {
+        delay(1000);
+        uint16_t mv; int16_t ma;
+        if (board_read_power(mv, ma)) { sum += ma; ++n; }
+    }
+    return n ? sum / n : 0;
+}
+
+// Edges seen on the GPS RX pin in `ms`. The module bursts its sentences once a
+// second, so a powered GPS gives hundreds of edges and a dead one gives none.
+int gpsRxEdges(uint32_t ms) {
+    int edges = 0, last = gpio_get_level((gpio_num_t)BOARD_GPS_RXD);
+    for (uint32_t t0 = millis(); millis() - t0 < ms; ) {
+        int v = gpio_get_level((gpio_num_t)BOARD_GPS_RXD);
+        if (v != last) { ++edges; last = v; }
+    }
+    return edges;
+}
+
+void radioRailOffProbe() {
+    const int maOn = avgBatteryMa();
+    const int edgesOn = gpsRxEdges(1200);
+    board_radio_power(false);
+    uint8_t out0 = 0xFF, cfg0 = 0xFF;
+    i2cLock();
+    Wire.beginTransmission(0x20); Wire.write(0x02);   // XL9555 output port 0
+    bool okOut = Wire.endTransmission(false) == 0 && Wire.requestFrom(0x20, 1) == 1;
+    if (okOut) out0 = Wire.read();
+    Wire.beginTransmission(0x20); Wire.write(0x06);   // config port 0 (1 = input)
+    bool okCfg = Wire.endTransmission(false) == 0 && Wire.requestFrom(0x20, 1) == 1;
+    if (okCfg) cfg0 = Wire.read();
+    i2cUnlock();
+    const int maOff = avgBatteryMa();
+    const int edgesOff = gpsRxEdges(1200);
+    diag::log("sleep: radio rail off -> xl9555 out0=0x%02x cfg0=0x%02x (io%d %s, %s); "
+              "battery %dmA -> %dmA (delta %d); gps rx edges %d -> %d",
+              out0, cfg0, IOEXP_PIN_RADIO_POWER,
+              (okOut && !(out0 & (1 << IOEXP_PIN_RADIO_POWER))) ? "low" : "NOT LOW",
+              (okCfg && !(cfg0 & (1 << IOEXP_PIN_RADIO_POWER))) ? "output" : "NOT OUTPUT",
+              maOn, maOff, maOff - maOn, edgesOn, edgesOff);
+}
+}  // namespace
+
+// The map the device leaves on the glass when it powers off. Logs what it got, because
+// this frame is the one nobody can watch being built.
+void renderFarewell(uint8_t* fb) {
+    memset(fb, 0xFF, fbSize);
+    mapMpp = 32.0f;   // max zoom-out (1/2/4/8/16/32 m per px)
+    // Always north-up for the farewell. This image sits on the glass for
+    // days; rotated to whatever heading the last fix happened to have, it is
+    // unreadable as a map of where the bike is. (Deep sleep follows
+    // immediately, so mutating the live setting here is harmless.)
+    mapTrackUp = false;
+    RideState s = g_state.snapshot();
+    // Save the last known position on the way down, so the next boot's
+    // GPS warm-start seed is as fresh as possible.
+    if (s.everHadFix) settings::setLastPosition(s.latitude, s.longitude);
+    MapScreenData map = {};
+    const uint32_t t0 = millis();
+    buildMapScreenData(s, map, /*finalFrame=*/true);
+    // The widest zoom only suits a card that has that much map. Past what was
+    // downloaded it is blank paper, with the map a patch in the middle, and this frame
+    // stays up for days. So go in to the widest view the card can fill. A card with
+    // nothing that fills any view keeps the widest, since that shows the most it has.
+    if (map.projectedTiles < map.wantedTiles) {
+        for (float mpp = 16.0f; mpp >= 2.0f; mpp /= 2.0f) {
+            if (!map_store::coversView(map.centerLat, map.centerLon, mpp)) continue;
+            mapMpp = mpp;
+            map = {};
+            buildMapScreenData(s, map, /*finalFrame=*/true);
+            break;
+        }
+    }
+    const uint32_t t1 = millis();
+    ui_render_map_features(map, s, fb);
+    diag::log("farewell: %d m/px project=%lu draw=%lu tiles=%d/%d polys=%d water=%d parks=%d%s%s at=%.5f,%.5f",
+              (int)mapMpp, (unsigned long)(t1 - t0), (unsigned long)(millis() - t1), map.projectedTiles,
+              map.wantedTiles, map.featureCount, map.waterCount, map.parkCount,
+              map.partial ? " CUT" : "", map.hasMap ? "" : " NOMAP", map.centerLat, map.centerLon);
+    ui_render_shutdown_screen(fb);
 }
 
 void shutdownDevice(uint8_t* fb, const char* reason) {
@@ -213,23 +427,7 @@ void shutdownDevice(uint8_t* fb, const char* reason) {
     // Full-screen map backdrop (last known position) with a POWERED OFF plate.
     // Force the widest zoom so the farewell shows the broadest area overview
     // (we're deep-sleeping right after, so mutating mapMpp is harmless).
-    memset(fb, 0xFF, fbSize);
-    {
-        mapMpp = 32.0f;   // max zoom-out (1/2/4/8/16/32 m per px)
-        // Always north-up for the farewell. This image sits on the glass for
-        // days; rotated to whatever heading the last fix happened to have, it is
-        // unreadable as a map of where the bike is. (Deep sleep follows
-        // immediately, so mutating the live setting here is harmless.)
-        mapTrackUp = false;
-        RideState s = g_state.snapshot();
-        // Save the last known position on the way down, so the next boot's
-        // GPS warm-start seed is as fresh as possible.
-        if (s.everHadFix) settings::setLastPosition(s.latitude, s.longitude);
-        MapScreenData map = {};
-        buildMapScreenData(s, map, /*finalFrame=*/true);
-        ui_render_map_features(map, s, fb);
-    }
-    ui_render_shutdown_screen(fb);
+    renderFarewell(fb);
     if (shadowFb) memcpy(shadowFb, fb, fbSize);
     // The shutdown screen has to survive on the glass for days with no power, so
     // it gets the one place a HARD clear is genuinely worth its cost: scrub to
@@ -255,14 +453,38 @@ void shutdownDevice(uint8_t* fb, const char* reason) {
     // e-paper needs no power to hold a frame, which is the whole premise of the
     // farewell screen.
     epdc_power_off_wait();
+    // Verify the rails are actually down (and force them if not) BEFORE the
+    // final SD flush, so the readback lands in the card's log. A device
+    // measured ~30 mA "off" for hours; the blind wait alone was not evidence.
+    epdc_power_off_verify();
+    // Then the ESP32 side of the panel bus. The driver leaves CKV/SPV high,
+    // and gpio_deep_sleep_hold_en() below would hold them high into the
+    // panel's dead logic rail for the whole sleep.
+    epdc_park_pins();
+    // Frontlight off and HELD: analogWrite() only parks the LEDC duty at 0,
+    // and a digital pad floats in deep sleep unless held. The factory sleep
+    // sequence zeroes this pin too (vendor examples/factory ui_sleep()).
+    analogWrite(BOARD_BL_EN, 0);
+    pinMode(BOARD_BL_EN, OUTPUT);
+    digitalWrite(BOARD_BL_EN, LOW);
+    gpio_hold_en((gpio_num_t)BOARD_BL_EN);
 
     // Drain users, then KEEP the bus lock through deep sleep. Releasing it
     // after SD.end() lets recorder/diag/MSC/LoRa tasks start new work while the
     // card is unmounted and power-down is in progress.
     sdLock();
-    diag::log("sleep: final SD flush; mounted=%d host=%d CS=%d/%d",
+    // Cut the GPS + LoRa rail HERE, before the final flush, and log whether it
+    // actually went down. The off drain is a steady ~32 mA with the panel
+    // verified off and its pins parked, which is the size of a GPS still
+    // searching, and nothing has ever confirmed this rail drops. The sdLock
+    // above keeps LoRa SPI quiet across the cut. Evidence: the expander's
+    // port-0 output/config bits, the battery current before and after, and
+    // whether the GPS is still talking on RX afterwards.
+    radioRailOffProbe();
+    diag::log("sleep: final SD flush; mounted=%d host=%d CS=%d/%d bl=%d",
               ride_recorder::sdMounted(), usb_storage::hostActive(),
-              digitalRead(BOARD_SD_CS), digitalRead(BOARD_LORA_CS));
+              digitalRead(BOARD_SD_CS), digitalRead(BOARD_LORA_CS),
+              digitalRead(BOARD_BL_EN));
     diag::flushToSD();
     diag::checkpoint("entering deep sleep");
     diag::storageStage(6);
@@ -280,6 +502,25 @@ void shutdownDevice(uint8_t* fb, const char* reason) {
     gpio_hold_en((gpio_num_t)BOARD_TOUCH_RST);
     gpio_deep_sleep_hold_en();
     board_radio_power(false);
+    // With the GPS + LoRa rail cut, nothing facing it may stay high: the
+    // deep-sleep hold freezes every pad as it is, and a held-high line feeds
+    // the dead rail through the parts' input clamps for the whole sleep. The
+    // UART TX to the GPS idles high, and LoRa CS was just driven high above.
+    // Outputs go low; inputs from the radios get pulled down rather than left
+    // floating. MOSI/SCLK/MISO are shared with the SD card, and low is safe for
+    // it too; SD CS stays high.
+    for (int p : {BOARD_GPS_TXD, BOARD_LORA_CS, BOARD_LORA_RST,
+                  BOARD_SPI_MOSI, BOARD_SPI_SCLK}) {
+        gpio_reset_pin((gpio_num_t)p);
+        gpio_pullup_dis((gpio_num_t)p);
+        gpio_set_direction((gpio_num_t)p, GPIO_MODE_OUTPUT);
+        gpio_set_level((gpio_num_t)p, 0);
+    }
+    for (int p : {BOARD_GPS_RXD, BOARD_LORA_IRQ, BOARD_LORA_BUSY, BOARD_SPI_MISO}) {
+        gpio_reset_pin((gpio_num_t)p);
+        gpio_pullup_dis((gpio_num_t)p);
+        gpio_pulldown_en((gpio_num_t)p);
+    }
 
     // Wait for BOOT to come back up before arming the wake on it. The power
     // dialog is opened by HOLDING BOOT, so the button can still be down when the
@@ -320,8 +561,25 @@ int16_t* routeScreenPts = nullptr;
 // Rows behind the list screens, rebuilt on entry/render
 ble_sensors::Candidate sensorCands[8];
 int sensorCandCount = 0;
-char routeFiles[5][routes::MAX_NAME];
+
+// Navigate and Ride History page through a listing read from the card once —
+// when the screen opens, on REFRESH, or when the card or the ride being
+// recorded changes — never on the 1 Hz redraw: the card runs at 4 MHz under
+// sdLock, and touch is only read between loop passes. Paging just indexes the
+// copy. Both arrays live in PSRAM, allocated on first use.
+constexpr int kRouteListMax = 128;
+constexpr int kRideListMax = 256;
+char (*routeFiles)[routes::MAX_NAME] = nullptr;
 int routeFileCount = 0;
+ride_recorder::RideFile* rideFiles = nullptr;
+int rideFileCount = 0;
+bool listStale = true;    // re-read the card on the next render
+int listPage = 0;         // which page of kMenuRowCount rows is showing
+// What the last frame showed, so a tap maps to the row the rider saw: the
+// whole list's length, and how many pinned rows ("Clear route", "Recording in
+// progress") sit ahead of the files.
+int listTotal = 0;
+int listPinned = 0;
 
 // Long-press tracking
 uint32_t touchDownAt = 0;
@@ -374,6 +632,11 @@ void noteActivity() {
 // still leaving an unchanged half-screen alone.
 constexpr int kDirtyClearTolerance = 24 * 960;
 
+// Set for one refresh() when greyed-out cells are arriving on the glass.
+bool hardClearToned = false;
+// Set for one refresh() when a zoom needs its water scrubbed: where that water is.
+const uint8_t* scrubBits = nullptr;
+
 bool refresh(bool screenChanged, bool fastInPage, bool listFast,
              bool forceClean = false, bool gc16 = false, bool fullFlash = false) {
     // screenChanged/fastInPage/listFast/forceClean/gc16 each selected an epdiy
@@ -413,6 +676,16 @@ bool refresh(bool screenChanged, bool fastInPage, bool listFast,
     // on the way out, not when the power sheet opens over it, and not on the
     // 1 Hz map redraws.
     if (fullFlash) epdc_clear_dirty(kDirtyClearTolerance);
+    if (hardClearToned) {
+        const EpdRect* rects = nullptr;
+        const int count = ui_render_dashboard_toned_rects(&rects);
+        epdc_clear_rects(rects, count);
+        hardClearToned = false;
+    }
+    if (scrubBits) {
+        epdc_scrub_bits(scrubBits);
+        scrubBits = nullptr;
+    }
     epdc_paint();
 
     if (dbgTiming)
@@ -435,7 +708,7 @@ bool screenIsFast(Screen s, bool overlay) {
 bool screenListFast(Screen s) {
     return s == SCREEN_MENU || s == SCREEN_SENSORS || s == SCREEN_ROUTES ||
            s == SCREEN_HISTORY || s == SCREEN_SETTINGS ||
-           s == SCREEN_DIRECTIONS;
+           s == SCREEN_DIRECTIONS || s == SCREEN_MAPLAYERS;
 }
 
 bool inRect(const EpdRect& r, int x, int y) {
@@ -445,6 +718,37 @@ bool inRect(const EpdRect& r, int x, int y) {
 void enterSensors();
 void leaveList();
 void handlePowerTap(int x, int y);
+void ackPagerTap(const EpdRect& r);
+
+// Open Navigate or Ride History on its first page, with a fresh read of the
+// card.
+void enterPagedList(Screen s) {
+    screen = s;
+    listPage = 0;
+    listStale = true;
+}
+
+// The pager footer of Navigate / Ride History (ui_render_pager). True when the
+// tap landed in the footer band, whether or not it hit a button, so a missed
+// arrow never falls through to "back to the menu".
+bool listPagerTap(int x, int y) {
+    if (y < kPagerTop) return false;
+    if (inRect(kPagerUp, x, y)) {
+        if (listPage > 0) { --listPage; ackPagerTap(kPagerUp); }
+    } else if (inRect(kPagerDown, x, y)) {
+        if ((listPage + 1) * kMenuRowCount < listTotal) {
+            ++listPage;
+            ackPagerTap(kPagerDown);
+        }
+    } else if (inRect(kPagerAction, x, y)) {
+        listStale = true;   // REFRESH: re-read the card
+        ackPagerTap(kPagerAction);
+    }
+    // The new page draws now, not at the next 1 Hz tick: the screen itself
+    // doesn't change, so nothing else would hurry it.
+    forceDraw = true;
+    return true;
+}
 
 // Navigate up one level in the screen hierarchy (front button, short press).
 void goBack() {
@@ -458,6 +762,7 @@ void goBack() {
     }
     switch (screen) {
         case SCREEN_GPSDEBUG: screen = SCREEN_SETTINGS; break;
+        case SCREEN_MAPLAYERS: screen = SCREEN_MAP; break;
         case SCREEN_DIRECTIONS: screen = directionsFrom; break;
         case SCREEN_SETTINGS:
         case SCREEN_ROUTES:
@@ -538,6 +843,18 @@ void ackZoomTap(bool zoomIn) {
     zoomHeld = zoomIn ? 1 : 2;
 }
 
+// Answer a pager tap (arrow or the action button) NOW, the way ackZoomTap
+// answers a zoom: fill the button black on the glass before the page is
+// rebuilt. The next page only changes a few rows of text, which on e-paper is
+// easy to miss, so without this a tap that registered looked like one that
+// hadn't. The redraw that follows draws the button normally again. Through
+// refresh() so the shadow buffer matches the glass.
+void ackPagerTap(const EpdRect& r) {
+    uint8_t* fb = epdc_framebuffer();
+    epd_fill_rect(r, ui::INK, fb);
+    refresh(false, true, false);
+}
+
 void handleTap(int x, int y) {
     // The "Start navigation?" prompt owns every tap while it is up. START
     // begins navigation; any other tap dismisses it, so it can never trap
@@ -568,6 +885,15 @@ void handleTap(int x, int y) {
     // rider is most likely to hit by accident — and it threw away the thing they
     // probably wanted, which is to see what is coming up. Navigation is ended
     // from the menu instead.
+    // A message popup over the band is dismissed by tapping it, ahead of what
+    // the band would otherwise do underneath (directions, resume).
+    if (meshNoticeShown() && inRect(kNavBanner, x, y) &&
+        (screen == SCREEN_DASH || screen == SCREEN_MAP)) {
+        noticeUp = false;
+        noteActivity();
+        return;
+    }
+
     if (routes::navActive() && inRect(kNavBanner, x, y) &&
         (screen == SCREEN_DASH || screen == SCREEN_MAP)) {
         directionsFrom = screen;
@@ -592,6 +918,25 @@ void handleTap(int x, int y) {
     switch (screen) {
         case SCREEN_DASH:
         case SCREEN_MAP:
+            // The SEGMENT page's pager (two or more relevant segments): the
+            // list pager's up / down, previous / next segment. Like the other
+            // paged lists it stops at the ends (that arrow is not drawn).
+            if (screen == SCREEN_DASH &&
+                dash_config::page(dashPage).kind == DP_SEGMENT &&
+                (inRect(kPagerUp, x, y) || inRect(kPagerDown, x, y))) {
+                seg::View v;
+                int list[seg::MAX_LIST], n = 0;
+                segSelectedView(millis(), v, list, n);
+                if (n >= 2) {
+                    const int to = v.listPos - 1 + (inRect(kPagerUp, x, y) ? -1 : 1);
+                    if (to >= 0 && to < n) {
+                        segSel = list[to];
+                        ackPagerTap(inRect(kPagerUp, x, y) ? kPagerUp : kPagerDown);
+                        forceDraw = true;
+                    }
+                    break;
+                }
+            }
             // Transport controls on the MUSIC page. Handled before the shared
             // dash/map targets so the buttons win over the "strip" fallthrough;
             // the status bar above them still opens the menu as everywhere.
@@ -614,6 +959,26 @@ void handleTap(int x, int y) {
                 }
                 break;
             }
+            // The STOPWATCH page: START/PAUSE, RESET, LAP — answered on the
+            // glass at once (noteActivity already forced the redraw). A tap
+            // anywhere else on the page does nothing, so a brush against the
+            // digits can't pause the clock. A disabled button (RESET while
+            // running, LAP while paused) does nothing either.
+            if (screen == SCREEN_DASH &&
+                dash_config::page(dashPage).kind == DP_STOPWATCH &&
+                y >= ui::STATUS_H) {
+                if (inRect(kStopwatchToggle, x, y)) {
+                    stopwatch.toggle(millis());
+                    forceDraw = true;
+                } else if (inRect(kStopwatchReset, x, y)) {
+                    if (stopwatch.canReset() && stopwatch.reset())
+                        forceDraw = true;
+                } else if (inRect(kStopwatchLap, x, y)) {
+                    if (stopwatch.canLap() && stopwatch.lap(millis()))
+                        forceDraw = true;
+                }
+                break;
+            }
             // The WORKOUT page, same shape as the music block above.
             // Everything here answers on the glass at once; there is no
             // phone round trip to wait for. Navigation is the prev/next
@@ -624,14 +989,55 @@ void handleTap(int x, int y) {
                 y >= ui::STATUS_H) {
                 WorkoutView wv;
                 workout_service::view(wv);
+                if (!wv.loaded) {
+                    // The picker. A row tap queues the load on the loop
+                    // task (the same load as the app's [0x11]); the row
+                    // reads LOADING until the page flips to READY.
+                    if (workoutPickShown && workoutPick) {
+                        const WorkoutPickPage& p = *workoutPick;
+                        if (inRect(kPagerUp, x, y)) {
+                            if (workoutPickIdx > 0) {
+                                --workoutPickIdx;
+                                ackPagerTap(kPagerUp);
+                            }
+                        } else if (inRect(kPagerDown, x, y)) {
+                            if (p.first + p.count < p.total) {
+                                ++workoutPickIdx;
+                                ackPagerTap(kPagerDown);
+                            }
+                        } else if (inRect(kPagerAction, x, y)) {
+                            if (p.state != WLIST_SCANNING) {
+                                workout_service::requestListRefresh();
+                                ackPagerTap(kPagerAction);
+                            }
+                        } else if (p.state == WLIST_READY &&
+                                   y >= kWorkoutRowTop &&
+                                   y < kWorkoutRowTop +
+                                           kWorkoutRowH * kWorkoutRowsPerPage) {
+                            int r = (y - kWorkoutRowTop) / kWorkoutRowH;
+                            if (r < p.count && p.rows[r].ok)
+                                workout_service::requestLoad(p.rows[r].file);
+                        }
+                    }
+                    forceDraw = true;
+                    break;
+                }
+                if (workoutViewReady(wv) && !workoutAllOpen &&
+                    inRect(kWorkoutRedo, x, y)) {
+                    // READY's left strip: back to the picker. Unloading is
+                    // what the app's Stop does too, so the app follows.
+                    workout_service::unload();
+                    forceDraw = true;
+                    break;
+                }
                 if (workoutAllOpen) {
-                    if (inRect(kWorkoutPageUp, x, y)) {
+                    if (inRect(kPagerUp, x, y)) {
                         if (workoutListPage > 0) --workoutListPage;
-                    } else if (inRect(kWorkoutPageDown, x, y)) {
+                    } else if (inRect(kPagerDown, x, y)) {
                         if ((workoutListPage + 1) * kWorkoutRowsPerPage <
                             wv.segCount)
                             ++workoutListPage;
-                    } else if (inRect(kWorkoutClose, x, y)) {
+                    } else if (inRect(kPagerAction, x, y)) {
                         workoutAllOpen = false;
                     } else if (y >= kWorkoutRowTop &&
                                y < kWorkoutRowTop +
@@ -674,6 +1080,11 @@ void handleTap(int x, int y) {
             }
             if (screen == SCREEN_MAP && x >= kMapZoom.zoomX &&
                 x < kMapZoom.zoomX + kMapZoom.size) {
+                // MAP LAYERS: which cycling layers the map draws.
+                if (y >= kMapZoom.layersY && y < kMapZoom.layersY + kMapZoom.size) {
+                    screen = SCREEN_MAPLAYERS;
+                    break;
+                }
                 if (y >= kMapZoom.zoomInY && y < kMapZoom.zoomInY + kMapZoom.size) {
                     if (mapMpp > 1.0f) mapMpp /= 2.0f;
                     ackZoomTap(true);
@@ -746,9 +1157,9 @@ void handleTap(int x, int y) {
                             screen = SCREEN_DASH;
                         }
                         break;
-                    case 1: screen = SCREEN_ROUTES; break;
+                    case 1: enterPagedList(SCREEN_ROUTES); break;
                     case 2: sensorsFrom = SCREEN_MENU; enterSensors(); break;
-                    case 3: screen = SCREEN_HISTORY; break;
+                    case 3: enterPagedList(SCREEN_HISTORY); break;
                     case 4: screen = SCREEN_SETTINGS; break;
                 }
             } else {
@@ -757,23 +1168,29 @@ void handleTap(int x, int y) {
             break;
         }
         case SCREEN_SENSORS: {
+            // PAIRED DEVICES: row 0 is the phone (fixed pairing), the sensor
+            // candidates follow it.
             int row = (y - kMenuRowTop) / kMenuRowH;
-            if (y >= kMenuRowTop && row >= 0 && row < sensorCandCount &&
-                row < kMenuRowCount) {
-                ble_sensors::pairCandidate(sensorCands[row].addr);
+            if (y >= kMenuRowTop && row == 0) {
+                sheetKind = SHEET_UNPAIR;   // UNPAIR PHONE? / NOT PAIRED
+                powerOverlay = true;
+            } else if (y >= kMenuRowTop && row >= 1 && row - 1 < sensorCandCount &&
+                       row < kMenuRowCount) {
+                ble_sensors::pairCandidate(sensorCands[row - 1].addr);
             } else {
                 leaveList();
             }
             break;
         }
         case SCREEN_ROUTES: {
+            if (listPagerTap(x, y)) break;
             int row = (y - kMenuRowTop) / kMenuRowH;
-            int base = routes::active() ? 1 : 0;
             if (y >= kMenuRowTop && row >= 0 && row < kMenuRowCount) {
-                if (routes::active() && row == 0) {
+                int idx = listPage * kMenuRowCount + row;
+                if (idx < listPinned) {
                     routes::clearRoute();
-                } else if (row - base < routeFileCount && row - base >= 0) {
-                    if (routes::load(routeFiles[row - base])) {
+                } else if (idx < listTotal && idx - listPinned < routeFileCount) {
+                    if (routes::load(routeFiles[idx - listPinned])) {
                         screen = SCREEN_MAP;
                     }
                 }
@@ -783,7 +1200,8 @@ void handleTap(int x, int y) {
             break;
         }
         case SCREEN_HISTORY:
-            screen = SCREEN_MENU;
+            // Rows aren't actions (yet): any tap outside the pager goes back.
+            if (!listPagerTap(x, y)) screen = SCREEN_MENU;
             break;
         case SCREEN_SETTINGS: {
             int row = (y - kMenuRowTop) / kSettingsRowH;
@@ -859,6 +1277,17 @@ void handleTap(int x, int y) {
             // is the only way out.
             break;
         }
+        case SCREEN_MAPLAYERS: {
+            // A row flips its layer; the map picks the mask up on its next
+            // frame. Anything else does nothing — Home goes back to the map,
+            // as on Settings, so a near-miss never navigates away mid-edit.
+            const int row = ui_map_layers_hit(x, y);
+            if (row >= 0) {
+                settings::setMapLayers(settings::mapLayers() ^ ui_map_layer_bit(row));
+                ble_server::pushMapLayersToPhone();   // keep the app's switches in step
+            }
+            break;
+        }
         case SCREEN_GPSDEBUG:
             // Experimental: a tap in the top band runs the smooth-drive
             // pipeline self-test; anywhere else navigates back to Settings.
@@ -878,12 +1307,219 @@ void handleTap(int x, int y) {
 }
 
 void handlePowerTap(int x, int y) {
+    if (sheetKind == SHEET_UNPAIR) {
+        // UNPAIR only exists while a phone is paired; on the "not paired"
+        // sheet that rect is empty paper and a tap there just closes it.
+        if (inRect(kPowerShutdown, x, y) && ble_server::phonePaired()) {
+            ble_server::requestUnpair();
+            diag::log("ui: unpair phone confirmed on the panel");
+        }
+        powerOverlay = false;   // UNPAIR, CANCEL/CLOSE or outside: done
+        return;
+    }
     if (inRect(kPowerShutdown, x, y)) {
         uint8_t* fb = epdc_framebuffer();
         shutdownDevice(fb, "user power-off (dialog)");  // does not return
     } else {
         // CANCEL, or a tap anywhere outside the sheet, dismisses it.
         powerOverlay = false;
+    }
+}
+
+// The letters in a rider's map marker: the first two of their name, "Al" for
+// Alex, so two riders sharing an initial still read apart. A name nobody set
+// ("OpenTrail 1a2b", "Meshtastic 1a2b") would give everyone the same letters,
+// so those fall back to the short name, which is unique-ish by default.
+static void peerInitials(const mesh_service::Node& nd, char out[3]) {
+    const char* name = nd.longName;
+    if (!strncmp(name, "OpenTrail ", 10) || !strncmp(name, "Meshtastic ", 11))
+        name = "";
+    for (const char* src : {name, (const char*)nd.shortName}) {
+        int n = 0;
+        for (const char* c = src; *c && n < 2; ++c) {
+            if (!isalnum((unsigned char)*c)) continue;
+            out[n] = n ? (char)tolower((unsigned char)*c) : (char)toupper((unsigned char)*c);
+            ++n;
+        }
+        out[n] = 0;
+        if (n) return;
+    }
+    snprintf(out, 3, "?");
+}
+
+// Riders on our private mesh channels who have told us where they are (see
+// MapPeer). Public-channel positions are left off: those are strangers, and a
+// busy public mesh would cover the map in them.
+void buildMapPeers(double lat, double lon, float rot, bool useMiles,
+                   MapScreenData& map) {
+    static MapPeer peers[16];
+    int count = 0;
+    const uint32_t now = millis();
+    const int n = mesh_service::nodeCount();
+    for (int i = 0; i < n && count < (int)(sizeof(peers) / sizeof(peers[0])); ++i) {
+        mesh_service::Node nd;
+        if (!mesh_service::nodeAt(i, nd)) break;
+        if (!nd.hasPosition || nd.positionChannel == 0) continue;
+        const uint32_t age = now - nd.positionMs;
+        if (age > MESH_MAP_MAX_AGE_MS) continue;
+
+        // Project at a scale that cannot overflow the int16 screen coordinates
+        // — a rider 50 km off at 2 m/px is 25,000 px away. Only the direction
+        // matters once they are off the screen, and that survives the rescale.
+        const double dy = (nd.latitude - lat) * 111320.0;
+        const double dx = (nd.longitude - lon) * 111320.0 * cos(lat * M_PI / 180.0);
+        const float distM = (float)sqrt(dx * dx + dy * dy);
+        const float mpp = distM / mapMpp > 8000.0f ? distM / 8000.0f : mapMpp;
+        int16_t x, y;
+        map_tiles::geoToScreen(nd.latitude, nd.longitude, lat, lon, mpp,
+                               map.riderX, map.riderY, rot, x, y);
+
+        // Inside the map with room for the marker, clear of the top band when
+        // something is drawn in it; otherwise pinned further in, so the
+        // pointer reaching out of it toward them stays on the glass too.
+        const int bandBottom = ui::STATUS_H + (map.navBannerVisible ? 138 : 0);
+        MapPeer& p = peers[count];
+        p.offscreen = x < 24 || x > 540 - 24 || y < bandBottom + 24 ||
+                      y > ui::MAP_STRIP_TOP - 24;
+        const int left = 84, right = 540 - 84;
+        const int top = bandBottom + 84, bottom = ui::MAP_STRIP_TOP - 84;
+        if (p.offscreen) {
+            const float vx = x - map.riderX, vy = y - map.riderY;
+            float t = 1.0f;
+            if (vx > 0) t = fminf(t, (right - map.riderX) / vx);
+            if (vx < 0) t = fminf(t, (left - map.riderX) / vx);
+            if (vy > 0) t = fminf(t, (bottom - map.riderY) / vy);
+            if (vy < 0) t = fminf(t, (top - map.riderY) / vy);
+            // Slide in along the same line until it is clear of the chrome
+            // drawn over the map edge (compass, zoom column, scale bar), so the
+            // marker is neither buried nor mistaken for the compass needle.
+            const int compY = mapCompassCy(map.navBannerVisible);
+            auto underChrome = [&](float px, float py) {
+                const float cdx = px - kMapCompass.cx, cdy = py - compY;
+                const float cr = kMapCompass.r + 30;
+                if (cdx * cdx + cdy * cdy < cr * cr) return true;
+                if (px > kMapZoom.zoomX - 50 && py > kMapZoom.layersY - 50 &&
+                    py < kMapZoom.zoomOutY + kMapZoom.size + 50) return true;
+                if (px < 190 + 50 && py > ui::MAP_STRIP_TOP - 48 - 50) return true;
+                return false;
+            };
+            // In 4 px steps along the line, no nearer the rider than 80 px.
+            const float len = sqrtf(vx * vx + vy * vy);
+            const float edge = t;
+            for (float k = edge; k * len > 80.0f; k -= 4.0f / len) {
+                t = k;
+                // The marker and the tip of its pointer (78 px further out).
+                const float cx = map.riderX + vx * k, cy = map.riderY + vy * k;
+                if (!underChrome(cx, cy) &&
+                    !underChrome(cx + vx / len * 78, cy + vy / len * 78)) break;
+            }
+            x = (int16_t)(map.riderX + vx * t);
+            y = (int16_t)(map.riderY + vy * t);
+        }
+        p.x = x;
+        p.y = y;
+        p.stale = age > MESH_MAP_FRESH_MS;
+        peerInitials(nd, p.initials);
+        // Off the screen, how far: which way AND whether it is a wait at the
+        // next corner or a ride to catch up.
+        p.label[0] = 0;
+        if (p.offscreen) {
+            units::navDist(p.label, sizeof(p.label), distM, useMiles);
+            for (char* c = p.label; *c; ++c) *c = (char)toupper((unsigned char)*c);
+        }
+        count++;
+    }
+    map.peers = peers;
+    map.peerCount = count;
+}
+
+MapBaseKey mapKeyFor(const MapScreenData& map) {
+    MapBaseKey k;
+    k.lat = map.centerLat;
+    k.lon = map.centerLon;
+    k.mpp = map.metersPerPixel;
+    k.rotDeg = map.northDeg;
+    k.layers = map.layers;
+    k.tiles = map_store::generation();
+    k.hasMap = map.hasMap;
+    return k;
+}
+
+void mapCacheAllocate() {
+    if (mapCacheAllocated) return;
+    mapCacheAllocated = true;
+    const size_t bytes = fbSize / 4 + sizeof(MapLayerFacts) + kMapCachePois * sizeof(MapPoi) +
+                         fbSize / 8 + MAP_MAX_LABELS * sizeof(MapLabel);
+    for (int i = 0; i < MapBaseCache::kSlots; ++i)
+        mapCache.attach(i, (uint8_t*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM));
+    mapPrerenderFb = (uint8_t*)heap_caps_malloc(fbSize, MALLOC_CAP_SPIRAM);
+}
+
+MapLayerFacts* cachedFacts(const uint8_t* layer) { return (MapLayerFacts*)(layer + fbSize / 4); }
+MapPoi* cachedPois(const uint8_t* layer) {
+    return (MapPoi*)(layer + fbSize / 4 + sizeof(MapLayerFacts));
+}
+
+// Four framebuffer bytes, so eight pixels, to one byte and back. White is 1.
+void mapLayerPack(const uint8_t* fb, uint8_t* layer) {
+    for (size_t i = 0; i < fbSize / 4; ++i) {
+        uint8_t bits = 0;
+        for (int b = 0; b < 4; ++b) {
+            const uint8_t px = fb[i * 4 + b];
+            bits |= (uint8_t)(((px & 0x80) ? 2 : 0) | ((px & 0x08) ? 1 : 0)) << (2 * b);
+        }
+        layer[i] = bits;
+    }
+}
+
+void mapLayerExpand(const uint8_t* layer, uint8_t* fb) {
+    static uint32_t table[256];
+    if (!table[0xFF]) {
+        for (int v = 0; v < 256; ++v) {
+            uint8_t out[4];
+            for (int b = 0; b < 4; ++b) {
+                const int two = (v >> (2 * b)) & 3;
+                out[b] = (uint8_t)(((two & 2) ? 0xF0 : 0) | ((two & 1) ? 0x0F : 0));
+            }
+            memcpy(&table[v], out, 4);
+        }
+    }
+    uint32_t* words = (uint32_t*)fb;
+    for (size_t i = 0; i < fbSize / 4; ++i) words[i] = table[layer[i]];
+}
+
+void mapLayerKeep(const uint8_t* fb) { mapLayerPack(fb, mapLayerBeingKept); }
+
+uint8_t* cachedWater(const uint8_t* layer) {
+    return (uint8_t*)cachedPois(layer) + kMapCachePois * sizeof(MapPoi);
+}
+
+MapLabel* cachedLabels(const uint8_t* layer) {
+    return (MapLabel*)(cachedWater(layer) + fbSize / 8);
+}
+
+// What a stored layer needs besides its pixels. Call straight after drawing it.
+void mapCacheKeepExtras(uint8_t* layer, const MapScreenData& map) {
+    const int n = map.poiCount < kMapCachePois ? map.poiCount : kMapCachePois;
+    if (n) memcpy(cachedPois(layer), map.pois, n * sizeof(MapPoi));
+    MapLayerFacts* facts = cachedFacts(layer);
+    facts->poiCount = n;
+    facts->features = map.featureCount;
+    facts->tilePolys = map.tilePolys;
+    facts->projectedTiles = map.projectedTiles;
+    facts->wantedTiles = map.wantedTiles;
+    facts->parks = map.parkCount;
+    facts->waters = map.waterCount;
+    memcpy(facts->classes, map.clsCount, sizeof(facts->classes));
+    facts->names = map.nameCount;
+    facts->labels = ui_map_place_street_names(map, cachedLabels(layer));
+
+    uint8_t* bits = cachedWater(layer);
+    memset(bits, 0, fbSize / 8);
+    if (const uint8_t* mask = ui_map_dither_mask()) {
+        for (size_t i = 0; i < fbSize; ++i) {
+            if (mask[i]) bits[i >> 3] |= (uint8_t)(1 << (i & 7));
+        }
     }
 }
 
@@ -899,7 +1535,8 @@ void buildMapScreenData(const RideState& s, MapScreenData& map,
     // light. The compass has no such problem and is used below 5 km/h, if one
     // is fitted and has finished calibrating.
     const bool useCompass = s.compassValid && s.speedKmh < 5.0f;
-    const float heading = useCompass ? s.compassDeg : s.courseDeg;
+    const float heading = mapTestHeading >= 0.0f ? mapTestHeading
+                                                 : useCompass ? s.compassDeg : s.courseDeg;
     float rot = mapTrackUp ? -heading : 0.0f;
     map.headingDeg = mapTrackUp ? 0.0f : heading;
     map.northDeg = rot;
@@ -907,8 +1544,10 @@ void buildMapScreenData(const RideState& s, MapScreenData& map,
     // Tell the map renderer to drop the compass below the turn banner when one
     // is drawn over the top of the viewport. The pause banner sits in the same
     // band, so it displaces the compass the same way.
-    map.navBannerVisible = routes::navActive() || s.ridePaused;
+    map.navBannerVisible = routes::navActive() || s.ridePaused ||
+                           meshNoticeShown();
     map.metersPerPixel = mapMpp;
+    map.layers = settings::mapLayers();
 
     // Position priority: the device's own current GPS fix; else the connected
     // phone's recent location (fallback when our receiver is cold); else the
@@ -929,6 +1568,8 @@ void buildMapScreenData(const RideState& s, MapScreenData& map,
     } else {
         settings::lastPosition(lat, lon);
     }
+    map.centerLat = lat;
+    map.centerLon = lon;
     // The farewell frame is the one frame with no "next one".
     //
     // Every rule below exists because another frame is coming: draw only what
@@ -945,13 +1586,41 @@ void buildMapScreenData(const RideState& s, MapScreenData& map,
     // a power-off must not hang, and tiles come nearest-first, so a deadline
     // costs the far edge rather than the middle.
     static uint32_t frameDeadline;
-    frameDeadline = millis() + 4000;
-    map_store::renderInto(lat, lon, mapMpp, map.riderX, map.riderY, rot, map,
-                          finalFrame
-                              ? []() -> bool { return millis() < frameDeadline; }
-                              : []() -> bool { return !touchIrq && !touchWasDown; },
-                          /*cachedOnly=*/finalFrame ? false : !mapFullPass);
+    // 12 s, not the 4 it was: the widest view is about 2 MB, and the card manages about
+    // 400 KB/s, so a cold one takes 5 s and 4 s left only the tiles around the rider.
+    frameDeadline = millis() + 12000;
     map.hasMap = map_store::coversPosition(lat, lon);
+
+    // With this view's base layer already finished, the tiles have nothing left to
+    // give: skip them. Reading them here would be worse than wasted, because the
+    // zooms prerendered either side push this view's tiles out of RAM, and a frame
+    // that needs none of them would spend seconds on the card fetching them back.
+    mapFrameBase = nullptr;
+    if (mapCacheOn && !finalFrame) {
+        mapCacheAllocate();
+        mapFrameBase = mapCache.find(mapKeyFor(map), millis());
+    }
+    if (mapFrameBase) {
+        const MapLayerFacts* facts = cachedFacts(mapFrameBase);
+        map.pois = cachedPois(mapFrameBase);
+        map.poiCount = facts->poiCount;
+        map.featureCount = facts->features;
+        map.tilePolys = facts->tilePolys;
+        map.projectedTiles = facts->projectedTiles;
+        map.wantedTiles = facts->wantedTiles;
+        map.parkCount = facts->parks;
+        map.waterCount = facts->waters;
+        memcpy(map.clsCount, facts->classes, sizeof(facts->classes));
+        map.nameCount = facts->names;
+        map.labels = cachedLabels(mapFrameBase);
+        map.labelCount = facts->labels;
+    } else {
+        map_store::renderInto(lat, lon, mapMpp, map.riderX, map.riderY, rot, map,
+                              finalFrame
+                                  ? []() -> bool { return millis() < frameDeadline; }
+                                  : []() -> bool { return !touchIrq && !touchWasDown; },
+                              /*cachedOnly=*/finalFrame ? false : !mapFullPass);
+    }
 
     if (routes::active() && routeScreenPts) {
         int n = routes::pointCount();
@@ -968,6 +1637,42 @@ void buildMapScreenData(const RideState& s, MapScreenData& map,
         map.riddenPointCount = routes::progressIndex() + 1;
         map.showRemaining = true;
         map.remainingKm = routes::remainingKm();
+    }
+
+    // Not on the farewell frame: that one stays on the glass for days, long
+    // after anyone is still where it would show them.
+    if (!finalFrame) buildMapPeers(lat, lon, rot, s.useMiles, map);
+}
+
+// The map frame's base layer, from the cache if it can be, kept for next time if not.
+void renderMapWithCache(const MapScreenData& map, const RideState& s, uint8_t* fb) {
+    const uint32_t now = millis();
+    const MapBaseKey key = mapKeyFor(map);
+    if (!mapSameView(key, mapViewKey)) {
+        mapViewKey = key;
+        mapStillSince = now;
+    }
+    if (!mapCacheOn) {
+        ui_render_map(map, s, fb);
+        return;
+    }
+    mapFrameWater = nullptr;
+    if (mapFrameBase) {
+        mapCacheHits++;
+        mapFrameWater = cachedWater(mapFrameBase);
+        mapLayerExpand(mapFrameBase, fb);
+        ui_render_map(map, s, fb, /*baseDrawn=*/true);
+        return;
+    }
+    mapCacheMisses++;
+    // A partial frame is missing tiles, so it is not worth keeping.
+    uint8_t* save = map.partial ? nullptr : mapCache.claim(now);
+    mapLayerBeingKept = save;
+    ui_render_map(map, s, fb, false, save ? mapLayerKeep : nullptr);
+    if (save) {
+        mapCacheKeepExtras(save, map);
+        mapCache.commit(save, key, now);
+        mapFrameWater = cachedWater(save);
     }
 }
 
@@ -996,7 +1701,7 @@ void renderMapScreen(const RideState& s, uint8_t* fb) {
         if (dbgTiming) diag::log("map: frame dropped for a touch");
         return;
     }
-    ui_render_map(map, s, fb);
+    renderMapWithCache(map, s, fb);
     // ui_render_map redraws the buttons unpressed, so re-assert the held one on
     // top of it. Released only once the frame is complete — a partial frame
     // means tiles are still coming.
@@ -1020,15 +1725,156 @@ void renderMapScreen(const RideState& s, uint8_t* fb) {
     if (dbgTiming)
         diag::log("map: project=%lu draw=%lu polys=%d (tiles=%d base=%d) "
                   "cls[maj=%d pri=%d sec=%d ter=%d min=%d path=%d] ntiles=%d/%d%s "
-                  "mpp=%d",
+                  "mpp=%d pois=%d/%d names=%d/%d at=%.5f,%.5f peers=%d",
                   (unsigned long)(m1 - m0), (unsigned long)(millis() - m1),
                   map.featureCount, map.tilePolys, map.featureCount - map.tilePolys,
                   map.clsCount[0], map.clsCount[1], map.clsCount[2], map.clsCount[3],
                   map.clsCount[4], map.clsCount[5],
                   map.projectedTiles, map.wantedTiles,
-                  map.partial ? " cut" : "", (int)mapMpp);
+                  map.partial ? " cut" : "", (int)mapMpp,
+                  map.poiCount, map_tiles::projectStats().poisDropped,
+                  ui_map_labels_drawn(), map.nameCount,
+                  map.centerLat, map.centerLon, map.peerCount);
     drawNavBanner(fb);
     drawPauseBanner(s, fb);
+    drawMeshNotice(fb);
+}
+
+// With the view holding still and nothing else to do, render one zoom either side, one
+// per call, so a tap only has to put it on the panel. Runs in the UI task's idle time and
+// gives way to a finger, which is checked all the way through.
+void mapPrerenderStep() {
+    if (!mapCacheOn || screen != SCREEN_MAP || powerOverlay || routes::navPending() ||
+        zoomHeld) return;
+    const uint32_t now = millis();
+    if (now - mapStillSince < kMapStillMs || (int32_t)(now - mapPrerenderNotBefore) < 0) return;
+    if (touchIrq || touchWasDown) return;
+
+    for (const float mpp : {mapMpp / 2.0f, mapMpp * 2.0f}) {
+        if (mpp < 1.0f || mpp > 32.0f) continue;
+        MapBaseKey want = mapViewKey;
+        want.mpp = mpp;
+        if (mapCache.find(want, now)) continue;
+        if (!mapPrerenderFb) return;
+
+        const float liveMpp = mapMpp;
+        const bool liveFullPass = mapFullPass;
+        mapMpp = mpp;
+        mapFullPass = true;      // this one may read the card, and has the time to
+        MapScreenData map = {};
+        const RideState s = g_state.snapshot();
+        buildMapScreenData(s, map);
+        mapMpp = liveMpp;
+        mapFullPass = liveFullPass;
+
+        // The bike can have moved since mapViewKey, onto a layer that is already kept.
+        // That frame has its counts but no features, so there is nothing here to draw.
+        if (mapFrameBase) return;
+        // Only now: a claim gives up a slot's layer, and that is worth doing for a
+        // frame that is going to be drawn.
+        uint8_t* px = mapCache.claim(millis());
+        if (!px) return;
+
+        memset(mapPrerenderFb, 0xFF, fbSize);
+        const bool done = !map.partial && ui_render_map_base(
+            map, mapPrerenderFb, []() -> bool { return !touchIrq && !touchWasDown; });
+        if (done) {
+            mapLayerPack(mapPrerenderFb, px);
+            mapCacheKeepExtras(px, map);
+            mapCache.commit(px, mapKeyFor(map), millis());
+            mapPrerenders++;
+        } else {
+            mapPrerendersCut++;
+            mapPrerenderNotBefore = millis() + kMapPrerenderRetryMs;
+        }
+        return;
+    }
+}
+
+// One full map frame through the cache, as the UI task would make it.
+void mapTestFrame(const RideState& s, MapScreenData& map, uint8_t* fb) {
+    map = {};
+    for (int i = 0; i < 3; ++i) map.stripFields[i] = dash_config::mapField(i);
+    memset(fb, 0xFF, fbSize);
+    mapFullPass = true;
+    buildMapScreenData(s, map);
+    renderMapWithCache(map, s, fb);
+    vTaskDelay(1);
+}
+
+// Console `maptest`: for each heading in track-up, a frame drawn from scratch must match
+// the one drawn from its cached layer byte for byte, a turn within tolerance must reuse
+// the layer, and one past it must not. Runs at the current zoom, on real tiles.
+void mapSelfTest() {
+    mapCacheAllocate();
+    uint8_t* fresh = epdc_framebuffer();
+    uint8_t* cached = mapPrerenderFb;
+    if (!mapCacheOn || !cached) {
+        Serial.println("[maptest] needs mapcache on");
+        return;
+    }
+    const bool liveTrackUp = mapTrackUp;
+    const float liveHeading = mapTestHeading;
+    mapTrackUp = true;
+    const RideState s = g_state.snapshot();
+    MapScreenData map = {};
+    int failed = 0;
+    for (const float heading : {0.f, 1.f, 30.f, 45.f, 89.f, 90.f, 135.f, 180.f, 225.f, 270.f,
+                                315.f, 359.f}) {
+        mapCache.clear();
+        mapTestHeading = heading;
+        const uint32_t t0 = millis();
+        mapTestFrame(s, map, fresh);
+        const uint32_t freshMs = millis() - t0;
+        const bool cold = mapFrameBase == nullptr;
+        const bool partial = map.partial;
+        const int tiles = map.projectedTiles, wanted = map.wantedTiles;
+
+        const uint32_t t1 = millis();
+        mapTestFrame(s, map, cached);
+        const uint32_t cachedMs = millis() - t1;
+        const bool sameHit = mapFrameBase != nullptr;
+        size_t differ = 0;
+        for (size_t i = 0; i < fbSize; ++i) differ += fresh[i] != cached[i];
+
+        // 360 is not a heading anything produces, but wrapping past north must still hit.
+        mapTestHeading = fmodf(heading + 1.0f, 360.0f);
+        mapTestFrame(s, map, cached);
+        const bool nearHit = mapFrameBase != nullptr;
+        mapTestHeading = fmodf(heading + 3.0f, 360.0f);
+        mapTestFrame(s, map, cached);
+        const bool farHit = mapFrameBase != nullptr;
+
+        const bool ok = cold && !partial && sameHit && differ == 0 && nearHit && !farHit;
+        failed += !ok;
+        Serial.printf("[maptest] %s heading %3.0f: tiles %d/%d, %lu ms fresh, %lu ms cached, "
+                      "%u bytes differ, +1 deg %s, +3 deg %s%s\n",
+                      ok ? "ok  " : "FAIL", heading, tiles, wanted, (unsigned long)freshMs,
+                      (unsigned long)cachedMs, (unsigned)differ, nearHit ? "reused" : "redrawn",
+                      farHit ? "reused" : "redrawn", partial ? " PARTIAL" : "");
+    }
+    mapTrackUp = liveTrackUp;
+    mapTestHeading = liveHeading;
+    mapFullPass = false;
+    mapCache.clear();
+    forceDraw = true;
+    Serial.printf("[maptest] %s at %d m/px\n", failed ? "FAILED" : "all passed", (int)mapMpp);
+}
+
+// Console `farewell`: the power-off screen without the power-off, held for a look.
+void farewellTest() {
+    const float liveMpp = mapMpp;
+    const bool liveTrackUp = mapTrackUp;
+    uint8_t* fb = epdc_framebuffer();
+    renderFarewell(fb);
+    if (shadowFb) memcpy(shadowFb, fb, fbSize);
+    epdc_clear();
+    epdc_paint();
+    epdc_paint_wait();
+    vTaskDelay(pdMS_TO_TICKS(30000));
+    mapMpp = liveMpp;
+    mapTrackUp = liveTrackUp;
+    forceDraw = true;
 }
 
 // Turn-by-turn banner across the top, shown on the map AND the dashboard while
@@ -1058,6 +1904,14 @@ void drawPauseBanner(const RideState& s, uint8_t* fb) {
     bandDrawnThisFrame = true;
 }
 
+// A private-channel message, over whatever else is in the band for its ten
+// seconds (except a turn that is close — see meshNoticeShown).
+void drawMeshNotice(uint8_t* fb) {
+    if (!meshNoticeShown()) return;
+    ui_render_mesh_notice(notice.from, notice.channelName, notice.text, fb);
+    bandDrawnThisFrame = true;
+}
+
 void enterSensors() {
     ble_sensors::setScanAlways(true);
     screen = SCREEN_SENSORS;
@@ -1084,6 +1938,11 @@ const char* kindsText(uint8_t mask) {
 // Compact kind label for the Sensors row subtitle (must stay short so the row
 // fits the screen width).
 const char* shortKinds(uint8_t mask) {
+    // Speed & Cadence: an unidentified 0x1816 device carries both bits until
+    // it has connected and said which it is (ble_sensors.h).
+    constexpr uint8_t kCsc = 1 << ble_sensors::KIND_CSC, kSpd = 1 << ble_sensors::KIND_SPEED;
+    if ((mask & (kCsc | kSpd)) == (kCsc | kSpd)) return (mask & 0xb) ? "Sensor" : "Speed/Cad";
+    if (mask & kSpd) return (mask & 0xf) ? "Sensor" : "Speed";
     switch (mask & 0xf) {
         case 1: return "HR";
         case 2: return "Power";
@@ -1097,21 +1956,50 @@ const char* shortKinds(uint8_t mask) {
     }
 }
 
+// Keep the page in range when the list shrinks under it (a route cleared,
+// a REFRESH that found fewer files).
+void clampListPage() {
+    const int last = listTotal > 0 ? (listTotal - 1) / kMenuRowCount : 0;
+    if (listPage > last) listPage = last;
+    if (listPage < 0) listPage = 0;
+}
+
 void renderListScreen(uint8_t* fb) {
     ListRow rows[kMenuRowCount] = {};
     int count = 0;
     const char* title = "";
     const char* footer = "";
+    bool paged = false;   // Navigate / Ride History: rows + ui_render_pager
 
     switch (screen) {
         case SCREEN_SENSORS: {
-            title = "SENSORS";
+            title = "PAIRED DEVICES";
             footer = "tap a sensor to pair it · scanning...";
+            // Row 0: the phone this device belongs to (fixed pairing, see
+            // ble_server.cpp). Same row recipe as a sensor: name as the title,
+            // status first in the subtitle, inverted while connected. Tapping
+            // it opens the UNPAIR PHONE? / NOT PAIRED sheet.
+            {
+                const bool paired = ble_server::phonePaired();
+                const char* name = ble_server::pairedPhoneName();
+                snprintf(rows[0].title, sizeof(rows[0].title), "%s",
+                         paired && name[0] ? name : "Phone");
+                if (!paired)
+                    snprintf(rows[0].subtitle, sizeof(rows[0].subtitle),
+                             "Not paired · open the app to pair");
+                else if (ble_server::isPhoneConnected())
+                    snprintf(rows[0].subtitle, sizeof(rows[0].subtitle),
+                             "Connected · Phone · tap to unpair");
+                else
+                    snprintf(rows[0].subtitle, sizeof(rows[0].subtitle),
+                             "Paired · Phone · tap to unpair");
+                rows[0].inverted = paired && ble_server::isPhoneConnected();
+            }
             sensorCandCount = ble_sensors::getCandidates(sensorCands, 8);
-            count = sensorCandCount < kMenuRowCount ? sensorCandCount
-                                                    : kMenuRowCount;
-            for (int i = 0; i < count; ++i) {
-                auto& c = sensorCands[i];
+            count = 1 + (sensorCandCount < kMenuRowCount - 1 ? sensorCandCount
+                                                             : kMenuRowCount - 1);
+            for (int i = 1; i < count; ++i) {
+                auto& c = sensorCands[i - 1];
                 snprintf(rows[i].title, sizeof(rows[i].title), "%s",
                          c.name[0] ? c.name : c.addr);
                 // Status FIRST (short kind label second) so the important word
@@ -1139,26 +2027,43 @@ void renderListScreen(uint8_t* fb) {
         }
         case SCREEN_ROUTES: {
             title = "NAVIGATE";
-            footer = ride_recorder::sdMounted()
-                         ? "put .gpx files in /routes on the SD card"
-                         : "no SD card";
-            int base = 0;
-            if (routes::active()) {
-                snprintf(rows[0].title, sizeof(rows[0].title), "Clear route");
-                snprintf(rows[0].subtitle, sizeof(rows[0].subtitle),
-                         "%s · %.1f %s left", routes::activeName(),
-                         units::dist(routes::remainingKm(), settings::useMiles()),
-                         settings::useMiles() ? "mi" : "km");
-                rows[0].inverted = true;
-                base = 1;
+            paged = true;
+            const bool sd = ride_recorder::sdMounted();
+            footer = sd ? "put .gpx files in /routes on the SD card"
+                        : "no SD card";
+            if (!routeFiles)
+                routeFiles = (char(*)[routes::MAX_NAME])heap_caps_malloc(
+                    kRouteListMax * routes::MAX_NAME, MALLOC_CAP_SPIRAM);
+            static bool listedWithCard = false;
+            if (listStale || sd != listedWithCard) {
+                routeFileCount =
+                    sd && routeFiles ? routes::list(routeFiles, kRouteListMax)
+                                     : 0;
+                listedWithCard = sd;
+                listStale = false;
             }
-            routeFileCount = routes::list(routeFiles, 5 - base);
-            count = base + routeFileCount;
-            for (int i = 0; i < routeFileCount; ++i) {
-                snprintf(rows[base + i].title, sizeof(rows[0].title), "%s",
-                         routeFiles[i]);
-                snprintf(rows[base + i].subtitle, sizeof(rows[0].subtitle),
-                         "tap to ride this route");
+            // The active route is a pinned "Clear route" row ahead of the
+            // files, so it leads page 1.
+            listPinned = routes::active() ? 1 : 0;
+            listTotal = listPinned + routeFileCount;
+            clampListPage();
+            for (int i = listPage * kMenuRowCount;
+                 i < listTotal && count < kMenuRowCount; ++i, ++count) {
+                ListRow& r = rows[count];
+                if (i < listPinned) {
+                    snprintf(r.title, sizeof(r.title), "Clear route");
+                    snprintf(r.subtitle, sizeof(r.subtitle),
+                             "%s · %.1f %s left", routes::activeName(),
+                             units::dist(routes::remainingKm(),
+                                         settings::useMiles()),
+                             settings::useMiles() ? "mi" : "km");
+                    r.inverted = true;
+                } else {
+                    snprintf(r.title, sizeof(r.title), "%s",
+                             routeFiles[i - listPinned]);
+                    snprintf(r.subtitle, sizeof(r.subtitle),
+                             "tap to ride this route");
+                }
             }
             break;
         }
@@ -1192,59 +2097,65 @@ void renderListScreen(uint8_t* fb) {
         case SCREEN_HISTORY: {
             title = "RIDE HISTORY";
             footer = "rides upload from /rides on the SD card";
+            paged = true;
+            const bool sd = ride_recorder::sdMounted();
+            if (!rideFiles)
+                rideFiles = (ride_recorder::RideFile*)heap_caps_malloc(
+                    kRideListMax * sizeof(ride_recorder::RideFile),
+                    MALLOC_CAP_SPIRAM);
 
-            // A ride in progress gets a pinned row at the top; its still-open,
-            // unfinalized FIT file is then skipped in the scan below.
+            // A ride in progress gets a pinned row at the top; listRides()
+            // leaves its still-open, unfinalized FIT file out. Starting or
+            // finishing one changes the files, so it re-reads the card too.
             const char* activeFile = ride_recorder::currentRideFile();
-            if (activeFile[0]) {
-                RideState s = g_state.snapshot();
-                snprintf(rows[count].title, sizeof(rows[0].title),
-                         "Recording in progress");
-                uint32_t secs = s.elapsedS;
-                snprintf(rows[count].subtitle, sizeof(rows[0].subtitle),
-                         "%.1f %s · %lu:%02lu:%02lu",
-                         units::distM(s.distanceM, s.useMiles),
-                         units::distLabel(s.useMiles),
-                         (unsigned long)(secs / 3600),
-                         (unsigned long)(secs / 60 % 60),
-                         (unsigned long)(secs % 60));
-                rows[count].inverted = true;
-                count++;
+            static char listedActive[sizeof(ride_recorder::RideFile::name)];
+            static bool listedWithCard = false;
+            if (listStale || sd != listedWithCard ||
+                strcmp(activeFile, listedActive) != 0) {
+                rideFileCount =
+                    sd && rideFiles
+                        ? ride_recorder::listRides(rideFiles, kRideListMax)
+                        : 0;
+                snprintf(listedActive, sizeof(listedActive), "%s", activeFile);
+                listedWithCard = sd;
+                listStale = false;
             }
-
-            // The recorder writes FIT records on this same SPI bus 1 Hz while
-            // riding; scanning the directory without the lock corrupts that
-            // traffic and returns a garbled/empty list (why history looked
-            // inaccessible during a ride). Hold the lock for the whole scan.
-            sdLock();
-            File dir = SD.open(RIDE_DIR);
-            if (dir) {
-                for (File f = dir.openNextFile(); f && count < kMenuRowCount;
-                     f = dir.openNextFile()) {
-                    const char* base = strrchr(f.name(), '/');
-                    base = base ? base + 1 : f.name();
-                    // Skip subdirs, the in-progress file (shown above), and
-                    // stub rides too small to be worth opening.
-                    if (!f.isDirectory() && strcmp(base, activeFile) != 0 &&
-                        f.size() >= RIDE_MIN_USEFUL_BYTES) {
-                        snprintf(rows[count].title, sizeof(rows[0].title),
-                                 "%s", base);
-                        snprintf(rows[count].subtitle, sizeof(rows[0].subtitle),
-                                 "%lu KB", (unsigned long)(f.size() / 1024));
-                        count++;
-                    }
-                    f.close();
+            listPinned = activeFile[0] ? 1 : 0;
+            listTotal = listPinned + rideFileCount;
+            clampListPage();
+            for (int i = listPage * kMenuRowCount;
+                 i < listTotal && count < kMenuRowCount; ++i, ++count) {
+                ListRow& r = rows[count];
+                if (i < listPinned) {
+                    RideState s = g_state.snapshot();
+                    snprintf(r.title, sizeof(r.title), "Recording in progress");
+                    uint32_t secs = s.elapsedS;
+                    snprintf(r.subtitle, sizeof(r.subtitle),
+                             "%.1f %s · %lu:%02lu:%02lu",
+                             units::distM(s.distanceM, s.useMiles),
+                             units::distLabel(s.useMiles),
+                             (unsigned long)(secs / 3600),
+                             (unsigned long)(secs / 60 % 60),
+                             (unsigned long)(secs % 60));
+                    r.inverted = true;
+                } else {
+                    const ride_recorder::RideFile& f = rideFiles[i - listPinned];
+                    snprintf(r.title, sizeof(r.title), "%s", f.name);
+                    snprintf(r.subtitle, sizeof(r.subtitle), "%lu KB",
+                             (unsigned long)(f.size / 1024));
                 }
-                dir.close();
             }
-            sdUnlock();
             break;
         }
         default:
             break;
     }
     // Directions rows ARE turns, so each one leads with its maneuver arrow.
-    ui_render_list(title, rows, count, footer, fb, screen == SCREEN_DIRECTIONS);
+    ui_render_list(title, rows, count, footer, fb, screen == SCREEN_DIRECTIONS,
+                   paged);
+    if (paged)
+        ui_render_pager(listPage * kMenuRowCount, count, listTotal, "REFRESH",
+                        fb);
 }
 
 }  // namespace
@@ -1280,6 +2191,13 @@ uint32_t    bootMs[16];
 char        bootPending[28] = "";
 int         bootCount = 0;
 bool        bootScreenLive = false;
+// The boot painter task (bootPainterTask) and what setup() uses to talk to it.
+SemaphoreHandle_t bootMutex = nullptr;
+SemaphoreHandle_t bootPainterDone = nullptr;
+TaskHandle_t      bootPainter = nullptr;
+volatile bool     bootPainterQuit = false;
+void bootPainterStart();
+void bootPainterStop();
 }
 
 // Panel-only bring-up, split out of begin() so setup() can show progress while
@@ -1295,6 +2213,9 @@ bool beginPanel() {
     }
 
     EPDC_STEP("panel up");
+
+    if (settings::panelScan()) epdc_scan_enable(true);
+    if (settings::epdSkip()) epdc_row_skip(true);
 
     // Backlight — level set in Settings, applied here at boot.
     pinMode(BOARD_BL_EN, OUTPUT);
@@ -1346,21 +2267,21 @@ bool beginPanel() {
         MAX_ROUTE_SCREEN_PTS * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
 
     EPDC_STEP("buffers");
+    bootPainterStart();
     bootScreenLive = true;
     bootStatus("Display", true);
     return true;
 }
 
 namespace {
-// Repaint the boot screen from the current step table. Safe before beginPanel()
-// (no framebuffer yet) and after the dashboard takes over (bootScreenLive).
-void bootRepaint() {
-    if (!bootScreenLive) return;
+// Render and paint one boot frame from a snapshot of the step table. Runs on
+// the boot painter task, or inline when that task could not be created.
+void bootPaintFrame(const char* const* lines, const int8_t* state,
+                    const char (*detail)[28], const uint32_t* ms, int count) {
     uint8_t* fb = epdc_framebuffer();
     if (!fb) return;
     EPDC_STEP("bootRepaint: render");
-    ui_render_boot_screen(FIRMWARE_VERSION, bootLines, bootState, bootDetail,
-                          bootMs, bootCount, fb);
+    ui_render_boot_screen(FIRMWARE_VERSION, lines, state, detail, ms, count, fb);
     EPDC_STEP("bootRepaint: paint");
     epdc_paint();
     EPDC_STEP("bootRepaint: wait");
@@ -1388,6 +2309,83 @@ void bootRepaint() {
     EPDC_STEP("bootRepaint: done");
 }
 
+// The boot screen is drawn by its own task, so setup() never waits on the panel.
+//
+// Each frame costs ~400 ms (render, then the paint wait above), and with two
+// frames per subsystem that was over five seconds of every boot spent with
+// setup() blocked on the glass, more than the subsystems themselves took to
+// start. Now setup() only edits the step table and pokes this task, which
+// repaints whenever the panel is free, always from the latest table. Steps that
+// finish while a frame is being driven land together in the next one.
+//
+// The rule in bootPaintFrame() still holds: only this task paints during boot,
+// one frame at a time, each waited out. bootPainterStop() waits for the frame
+// in flight before the dashboard takes over the panel.
+void bootPainterTask(void*) {
+    // Snapshot buffers, so setup() can keep appending while a frame renders.
+    static const char* lines[16];
+    static int8_t state[16];
+    static char detail[16][28];
+    static uint32_t ms[16];
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (bootPainterQuit) break;
+        xSemaphoreTake(bootMutex, portMAX_DELAY);
+        const int count = bootCount;
+        memcpy(lines, bootLines, sizeof(lines));
+        memcpy(state, bootState, sizeof(state));
+        memcpy(detail, bootDetail, sizeof(detail));
+        memcpy(ms, bootMs, sizeof(ms));
+        xSemaphoreGive(bootMutex);
+        bootPaintFrame(lines, state, detail, ms, count);
+        if (bootPainterQuit) break;
+    }
+    xSemaphoreGive(bootPainterDone);
+    vTaskDelete(nullptr);
+}
+
+void bootPainterStart() {
+    bootMutex = xSemaphoreCreateMutex();
+    bootPainterDone = xSemaphoreCreateBinary();
+    // Core 0: setup() runs on core 1, and nothing else is scheduled on core 0
+    // until the tasks are created at the end of setup(), after the handover.
+    if (!bootMutex || !bootPainterDone ||
+        xTaskCreatePinnedToCore(bootPainterTask, "bootpaint", 6144, nullptr, 1,
+                                &bootPainter, 0) != pdPASS) {
+        bootPainter = nullptr;   // bootRepaint() falls back to painting inline
+        diag::log("boot: painter task not created, painting inline");
+    }
+}
+
+// Stop the painter, after the frame it is driving (if any) has finished.
+// Bounded: epdc_paint_wait() gives up after 6 s.
+void bootPainterStop() {
+    if (!bootPainter) return;
+    bootPainterQuit = true;
+    xTaskNotifyGive(bootPainter);
+    xSemaphoreTake(bootPainterDone, portMAX_DELAY);
+    bootPainter = nullptr;
+}
+
+// Ask for the boot screen to be repainted from the current step table. Safe
+// before beginPanel() (no framebuffer yet) and after the dashboard takes over
+// (bootScreenLive).
+void bootRepaint() {
+    if (!bootScreenLive) return;
+    if (bootPainter) {
+        xTaskNotifyGive(bootPainter);
+        return;
+    }
+    bootPaintFrame(bootLines, bootState, bootDetail, bootMs, bootCount);
+}
+
+// Guards the step table while setup() appends to it and the painter copies it.
+// A no-op before the painter exists.
+struct BootTableLock {
+    BootTableLock() { if (bootMutex) xSemaphoreTake(bootMutex, portMAX_DELAY); }
+    ~BootTableLock() { if (bootMutex) xSemaphoreGive(bootMutex); }
+};
+
 // Index of `step` in the table, or -1. Compared by pointer first since every
 // caller passes the same string literal, with a strcmp fallback.
 int bootFind(const char* step) {
@@ -1403,12 +2401,15 @@ int bootFind(const char* step) {
 // freeze. Pair every bootStep() with a bootStatus() carrying the same literal.
 void bootStep(const char* step) {
     if (!bootScreenLive) return;
-    if (bootCount >= (int)(sizeof(bootLines) / sizeof(*bootLines))) return;
-    bootLines[bootCount] = step;
-    bootState[bootCount] = BOOT_PENDING;
-    bootDetail[bootCount][0] = 0;
-    bootMs[bootCount] = millis();
-    ++bootCount;
+    {
+        BootTableLock lock;
+        if (bootCount >= (int)(sizeof(bootLines) / sizeof(*bootLines))) return;
+        bootLines[bootCount] = step;
+        bootState[bootCount] = BOOT_PENDING;
+        bootDetail[bootCount][0] = 0;
+        bootMs[bootCount] = millis();
+        ++bootCount;
+    }
     bootRepaint();
 }
 
@@ -1421,13 +2422,17 @@ void bootStatus(const char* step, bool ok) {
     // printed is not a log — you cannot tell what the device knew and when. The
     // announce line stays as it was; the result gets its own line, carrying
     // whatever detail was staged for it.
-    if (bootCount >= (int)(sizeof(bootLines) / sizeof(*bootLines))) return;
-    const int i = bootCount++;
-    bootLines[i] = step;
-    bootState[i] = ok ? BOOT_OK : BOOT_FAIL;
-    bootMs[i] = millis();
-    snprintf(bootDetail[i], sizeof(bootDetail[i]), "%s", bootPending);
-    bootPending[0] = 0;
+    {
+        BootTableLock lock;
+        if (bootCount >= (int)(sizeof(bootLines) / sizeof(*bootLines))) return;
+        const int i = bootCount;
+        bootLines[i] = step;
+        bootState[i] = ok ? BOOT_OK : BOOT_FAIL;
+        bootMs[i] = millis();
+        snprintf(bootDetail[i], sizeof(bootDetail[i]), "%s", bootPending);
+        bootPending[0] = 0;
+        ++bootCount;
+    }
     bootRepaint();
     // Put the boot log on the CARD, step by step, as soon as there is a card to
     // put it on.
@@ -1487,6 +2492,13 @@ bool begin() {
     // Hand the panel over to the dashboard: further bootStatus() calls no-op,
     // and the task's first refresh() paints the real UI over the boot screen.
     bootScreenLive = false;
+    // Let the boot painter finish the frame it is driving before anything else
+    // touches the panel. Steps still queued are dropped: the dashboard's first
+    // frame is about to cover them anyway.
+    bootPainterStop();
+    // The boot screen has sat there for seconds, in greys, and shows through a scrub.
+    // A boot already flashes, so one more costs nothing.
+    if (epdc_scan_enabled()) epdc_clear();
     return true;
 }
 
@@ -1504,7 +2516,7 @@ void applySdUpdate() {
     // Holding the lock across the flash also keeps every other card user off
     // the bus while the firmware is being read, which is what you want anyway.
     sdLock();
-    if (!SD.exists("/firmware.bin")) { sdUnlock(); return; }
+    if (!sdExists("/firmware.bin")) { sdUnlock(); return; }
 
     // Rename first so a bad/interrupted flash can never boot-loop re-trying it.
     SD.remove("/firmware.applied");
@@ -1586,6 +2598,7 @@ static int sensorKindArg(const char* a) {
     if (!strcasecmp(a, "hr") || !strcasecmp(a, "heart")) return ble_sensors::KIND_HR;
     if (!strcasecmp(a, "power") || !strcasecmp(a, "pwr")) return ble_sensors::KIND_POWER;
     if (!strcasecmp(a, "cadence") || !strcasecmp(a, "cad")) return ble_sensors::KIND_CSC;
+    if (!strcasecmp(a, "speed") || !strcasecmp(a, "spd")) return ble_sensors::KIND_SPEED;
     return KIND_BAD;
 }
 
@@ -1610,6 +2623,15 @@ static void printMeshReport() {
     mesh::nodeIdString(mesh_service::nodeNum(), id, sizeof(id));
     Serial.printf("[mesh] node %s '%s' (%s)\n", id, mesh_service::longName(),
                   mesh_service::shortName());
+    {
+        // Compare with the "Public Key" a Meshtastic app shows for this node.
+        uint8_t pub[32];
+        char b64[48];
+        if (mesh_service::publicKey(pub) && mesh::base64(pub, sizeof(pub), b64, sizeof(b64)))
+            Serial.printf("[mesh] public key %s\n", b64);
+        else
+            Serial.printf("[mesh] public key not loaded yet\n");
+    }
     uint8_t psk[16];
     mesh::defaultPsk(mesh_service::channelPskIndex(), psk);
     // Channel and modem on separate lines because they are separate settings, and
@@ -1655,6 +2677,9 @@ static void printMeshReport() {
                   (unsigned)s.rx, (unsigned)s.rxDropped,
                   (unsigned)s.rxOtherChannel, (unsigned)s.rxDuplicate,
                   (unsigned)s.tx, (unsigned)s.txFailed, (unsigned)s.acksRx);
+    Serial.printf("[mesh] pkiRx=%u pkiFailed=%u nodeInfoReplies=%u\n",
+                  (unsigned)s.pkiRx, (unsigned)s.pkiFailed,
+                  (unsigned)s.nodeInfoReplies);
 
     const int nn = mesh_service::nodeCount();
     Serial.printf("[mesh] %d neighbour%s:\n", nn, nn == 1 ? "" : "s");
@@ -1662,10 +2687,11 @@ static void printMeshReport() {
         mesh_service::Node n;
         if (!mesh_service::nodeAt(i, n)) continue;
         mesh::nodeIdString(n.num, id, sizeof(id));
-        Serial.printf("  %s %-20s %-5s %4d dBm snr %3d %d hop%s, %lus ago\n", id,
+        Serial.printf("  %s %-20s %-5s %4d dBm snr %3d %d hop%s, %lus ago%s\n", id,
                       n.longName[0] ? n.longName : "(no NodeInfo yet)",
                       n.shortName, n.rssi, n.snr, n.hops, n.hops == 1 ? "" : "s",
-                      (unsigned long)((millis() - n.lastHeardMs) / 1000));
+                      (unsigned long)((millis() - n.lastHeardMs) / 1000),
+                      n.hasPublicKey ? "  [key]" : "");
         if (n.hasPosition) {
             Serial.printf("             %.5f,%.5f  %dm  %u sats%s  (%lus ago)\n",
                           n.latitude, n.longitude, (int)n.altitudeM, n.satsInView,
@@ -1746,7 +2772,7 @@ static void printSensorReport() {
                       cs[i].connected ? "CONNECTED " : "",
                       cs[i].name);
     }
-    Serial.println("[sensors] 'disconnect <hr|power|cadence|radar|all>' drops a link, "
+    Serial.println("[sensors] 'disconnect <hr|power|cadence|speed|radar|all>' drops a link, "
                    "'forget <kind|mac|all>' unpairs for good");
 }
 
@@ -1762,7 +2788,9 @@ static void printConsoleHelp() {
     Serial.println("  crashlog [panic]     report status; panic deliberately reboots (no active ride)");
     Serial.println("  memfault [export]    offline crash status or non-destructive SDK chunk export");
     Serial.println("  diag                dump retained boot/recent/flash diagnostics (no SD needed)");
-    Serial.println("  diag sd [bytes]     read daily SD log over serial (default last 128 KiB)");
+    Serial.println("  diag sd [file] [bytes] [offset]  read an SD log over serial (default:");
+    Serial.println("                      today's, last 128 KiB; offset reads from there)");
+    Serial.println("  diag sd ls          list /logs files and sizes");
     Serial.println("  pm [on|off]         report PM/driver locks, or request light-sleep A/B");
     Serial.println("  bleinterval [status|fast]  measured link or transient fast request");
     Serial.println("  autosleep [on|off]   idle auto-shutdown, this boot only (default on)");
@@ -1780,6 +2808,7 @@ static void printConsoleHelp() {
     Serial.println("  mesh channel <name> [key]   set the channel (where — retunes)");
     Serial.println("  mesh <on|off>        power the LoRa radio");
     Serial.println("  autopause [sec|off]  ride timer pause after N s stopped (0/off disables)");
+    Serial.println("  wheel [mm]           speed-sensor wheel circumference (default 2105)");
     Serial.println("  workout <list|load <f>|start|pause|resume|stop|skip|back|goto <n>|ftp [W]>");
     Serial.println("  sensorsleep [on|off] sensor-link sleep experiment, this boot; status without argument");
     Serial.println("  sleepexp [on|off]    re-arm the light-sleep-with-phone experiment (this boot)");
@@ -2069,7 +3098,7 @@ static void runConsoleLine(char* line) {
     } else if (!strcasecmp(cmd, "disconnect")) {
         int want = sensorKindArg(arg);
         if (want == KIND_BAD) {
-            Serial.println("[cmd] disconnect <hr|power|cadence|radar|all>");
+            Serial.println("[cmd] disconnect <hr|power|cadence|speed|radar|all>");
             return;
         }
         ble_sensors::Link ls[ble_sensors::KIND_COUNT];
@@ -2100,7 +3129,7 @@ static void runConsoleLine(char* line) {
         }
         int want = sensorKindArg(arg);
         if (!arg) {
-            Serial.println("[cmd] forget <hr|power|cadence|radar|all|phone|aa:bb:..>");
+            Serial.println("[cmd] forget <hr|power|cadence|speed|radar|all|phone|aa:bb:..>");
         } else if (want == KIND_ALL) {
             ble_sensors::forgetAll();
             Serial.println("[sensors] every pairing cleared");
@@ -2123,6 +3152,63 @@ static void runConsoleLine(char* line) {
         }
         if (arg && !strcasecmp(arg, "fast")) ble_server::requestFastInterval();
         else ble_server::reportInterval();
+    } else if (!strcasecmp(cmd, "maptest")) {
+        mapSelfTest();
+    } else if (!strcasecmp(cmd, "farewell")) {
+        farewellTest();
+    } else if (!strcasecmp(cmd, "trackup")) {
+        if (arg) mapTrackUp = !strcasecmp(arg, "on");
+        forceDraw = true;
+        Serial.printf("[trackup] %s\n", mapTrackUp ? "on" : "off");
+    } else if (!strcasecmp(cmd, "heading")) {
+        mapTestHeading = arg && strcasecmp(arg, "off") ? atof(arg) : -1.0f;
+        forceDraw = true;
+        Serial.printf("[heading] %.0f\n", mapTestHeading);
+    } else if (!strcasecmp(cmd, "mapcache")) {
+        if (arg) {
+            if (strcasecmp(arg, "on") && strcasecmp(arg, "off")) {
+                Serial.println("[cmd] mapcache [on|off]");
+                return;
+            }
+            mapCacheOn = !strcasecmp(arg, "on");
+            if (!mapCacheOn) mapCache.clear();
+        }
+        Serial.printf("[mapcache] %s; %u hits, %u misses, %u prerendered, %u cut short; "
+                      "PSRAM free %u KB, largest block %u KB\n",
+                      mapCacheOn ? "on" : "off", (unsigned)mapCacheHits,
+                      (unsigned)mapCacheMisses, (unsigned)mapPrerenders,
+                      (unsigned)mapPrerendersCut,
+                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+                      (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+    } else if (!strcasecmp(cmd, "panelscan")) {
+        if (arg && !strcasecmp(arg, "tune")) {
+            const char* drive = strtok(nullptr, " \t");
+            const char* prime = strtok(nullptr, " \t");
+            if (!drive || !prime || !epdc_scan_tune(atoi(drive), atoi(prime))) {
+                Serial.println("[cmd] panelscan tune <draw passes> <erase prime>, with scan on");
+                return;
+            }
+        } else if (arg) {
+            if (strcasecmp(arg, "on") && strcasecmp(arg, "off")) {
+                Serial.println("[cmd] panelscan [on|off|tune <draw> <prime>]");
+                return;
+            }
+            const bool on = !strcasecmp(arg, "on");
+            if (epdc_scan_enable(on)) settings::setPanelScan(on);
+        }
+        Serial.printf("[panelscan] %s\n", epdc_scan_enabled() ? "on" : "off");
+        epdc_scan_report();
+    } else if (!strcasecmp(cmd, "epdskip")) {
+        if (arg) {
+            if (strtok(nullptr, " \t") ||
+                (strcasecmp(arg, "on") && strcasecmp(arg, "off"))) {
+                Serial.println("[cmd] epdskip [on|off]");
+                return;
+            }
+            const bool on = !strcasecmp(arg, "on");
+            if (epdc_row_skip(on)) settings::setEpdSkip(on);
+        }
+        Serial.printf("[epdskip] %s\n", epdc_row_skip_enabled() ? "on" : "off");
     } else if (!strcasecmp(cmd, "autosleep")) {
         if (arg) {
             if (strtok(nullptr, " \t") ||
@@ -2149,13 +3235,38 @@ static void runConsoleLine(char* line) {
     } else if (!strcasecmp(cmd, "diag")) {
         if (!arg) diag::dumpToSerial();
         else if (!strcasecmp(arg, "sd")) {
-            const char* amount = strtok(nullptr, " \t");
+            // diag sd [file] [bytes] [offset] | diag sd ls. A first token that
+            // isn't a number names a /logs file; no offset means the tail.
+            const char* tok = strtok(nullptr, " \t");
+            const char* file = nullptr;
+            bool bad = false;
+            if (tok && !strcasecmp(tok, "ls")) {
+                if (strtok(nullptr, " \t")) Serial.println("[cmd] diag sd ls");
+                else diag::listSDLogs();
+                return;
+            }
+            if (tok && !isdigit((unsigned char)tok[0])) {
+                file = tok;
+                bad = !diag::validLogName(file);
+                tok = strtok(nullptr, " \t");
+            }
+            unsigned long bytes = 131072;
+            long offset = -1;
             char* end = nullptr;
-            unsigned long bytes = amount ? strtoul(amount, &end, 10) : 131072;
-            if ((amount && (!*amount || *end || bytes < 256 || bytes > 262144)) || strtok(nullptr, " \t"))
-                Serial.println("[cmd] diag sd [256..262144 bytes]");
-            else diag::dumpSDToSerial((size_t)bytes);
-        } else Serial.println("[cmd] diag [sd [bytes]]");
+            if (tok) {
+                bytes = strtoul(tok, &end, 10);
+                bad |= !*tok || *end || bytes < 256 || bytes > 262144;
+                tok = strtok(nullptr, " \t");
+            }
+            if (tok) {
+                unsigned long o = strtoul(tok, &end, 10);
+                bad |= !*tok || *end || o > 0x7FFFFFFFul;
+                offset = (long)o;
+            }
+            if (bad || strtok(nullptr, " \t"))
+                Serial.println("[cmd] diag sd [file] [256..262144 bytes] [offset] | diag sd ls");
+            else diag::dumpSDToSerial(file, offset, (size_t)bytes);
+        } else Serial.println("[cmd] diag [sd [file] [bytes] [offset] | sd ls]");
     } else if (!strcasecmp(cmd, "pm")) {
         if (arg && !strcasecmp(arg, "on")) power_mgmt::requestSleep(true);
         else if (arg && !strcasecmp(arg, "off")) power_mgmt::requestSleep(false);
@@ -2220,6 +3331,18 @@ static void runConsoleLine(char* line) {
             !strcasecmp(arg, "on") || !strcasecmp(arg, "1"));
         Serial.printf("[sleepexp] light sleep with phone: %s\n",
                       ble_server::relaxedSleepAllowed() ? "ARMED" : "off");
+    } else if (!strcasecmp(cmd, "wheel")) {
+        if (arg && !settings::setWheelCircMm(atoi(arg)))
+            Serial.printf("[wheel] %s refused: %d..%d mm\n", arg,
+                          wheel_speed::kMinCircMm, wheel_speed::kMaxCircMm);
+        else if (arg)
+            ble_server::pushSettingsToPhone();   // mirror to the app
+        const RideState s = g_state.snapshot();
+        Serial.printf("[wheel] circumference %d mm; speed source %s (%.1f km/h), "
+                      "wheel sensor %s, %.0f m counted since boot\n",
+                      settings::wheelCircMm(), speed_source::name(s.speedSource),
+                      s.speedKmh, s.speedSensorConnected ? "connected" : "absent",
+                      s.wheelDistM);
     } else if (!strcasecmp(cmd, "autopause")) {
         if (arg) {
             int sec = !strcasecmp(arg, "off") ? 0 : atoi(arg);
@@ -2317,12 +3440,13 @@ static void runConsoleLine(char* line) {
         if (on) ble_sensors::noteActivity();
         Serial.printf("[cmd] sensor scan %s — 'sensors' lists what it hears\n", on ? "ON" : "off");
     } else if (!strcasecmp(cmd, "screen")) {
-        if (!arg) { Serial.println("[cmd] screen <map|dash|menu|settings|gps>"); return; }
+        if (!arg) { Serial.println("[cmd] screen <map|dash|menu|settings|gps|layers>"); return; }
         if      (!strcasecmp(arg, "map"))      screen = SCREEN_MAP;
         else if (!strcasecmp(arg, "dash"))     screen = SCREEN_DASH;
         else if (!strcasecmp(arg, "menu"))     screen = SCREEN_MENU;
         else if (!strcasecmp(arg, "settings")) screen = SCREEN_SETTINGS;
         else if (!strcasecmp(arg, "gps"))      screen = SCREEN_GPSDEBUG;
+        else if (!strcasecmp(arg, "layers"))   screen = SCREEN_MAPLAYERS;
         else { Serial.printf("[cmd] unknown screen '%s'\n", arg); return; }
         noteActivity();
     } else if (!strcasecmp(cmd, "zoom")) {
@@ -2417,6 +3541,7 @@ void task(void*) {
                 screen = SCREEN_SUMMARY;
             }
             routes::begin();
+            segments::begin();
             map_store::rescanCard();
             applySdUpdate();      // a firmware.bin may have been on the card
             usb_storage::begin(); // no-op if it already came up
@@ -2499,15 +3624,184 @@ void task(void*) {
             // places the idle timeout could otherwise switch the device off
             // underneath a rider who is very much still riding.
             if (now.deviceMoving) lastActivityMs = millis();
+
+            // The stopwatch's lap averages, fed every pass whatever page is
+            // up (a few samples a second; it integrates only while running).
+            // Speed is THE speed the dashboard shows, valid while any source
+            // is behind it. Power and cadence are the instantaneous readings
+            // while their source is actually reporting — the same 15 s
+            // freshness the dashboard greys those fields by. Cadence is
+            // whatever the CADENCE field shows: a cadence sensor, or a power
+            // meter's crank data (ble_sensors writes both to cadenceRpm).
+            const uint32_t ms = millis();
+            const bool powerFresh = now.powerConnected &&
+                                    now.powerW != 0xFFFF &&
+                                    ms - now.powerMs <= 15000;
+            const bool cadenceFresh = now.cadenceConnected &&
+                                      now.cadenceRpm != 0xFF &&
+                                      ms - now.cadenceMs <= 15000;
+            stopwatch.sample(ms, now.speedKmh,
+                             now.speedSource != speed_source::NONE,
+                             powerFresh ? now.powerW : 0, powerFresh,
+                             cadenceFresh ? now.cadenceRpm : 0, cadenceFresh);
+
+            // Live segments. A new starred set from the app replaces the old
+            // one (and abandons whatever effort was being timed on it).
+            if (segments::takePending(segDb)) {
+                segMatcher.attach(&segDb);
+                forceDraw = true;
+            }
+            // Power and heart rate for the effort's averages (the result
+            // screen), with the same 15 s freshness as everywhere else.
+            const bool hrFresh = now.hrConnected && now.heartRateBpm != 0xFF &&
+                                 ms - now.hrMs <= 15000;
+            segMatcher.sample(ms, powerFresh ? now.powerW : 0, powerFresh,
+                              hrFresh ? now.heartRateBpm : 0, hrFresh);
+            // Each fix once, stamped with when it arrived: the device's own
+            // GPS, else a fresh phone fix while the receiver has none.
+            static uint32_t lastSegFix = 0;
+            if (now.gpsFix && now.gpsFixMs != lastSegFix) {
+                lastSegFix = now.gpsFixMs;
+                segMatcher.update(now.gpsFixMs, now.latitude, now.longitude);
+            } else if (!now.gpsFix && now.phoneFixValid &&
+                       ms - now.phoneFixMs < 5000 &&
+                       now.phoneFixMs != lastSegFix) {
+                lastSegFix = now.phoneFixMs;
+                segMatcher.update(now.phoneFixMs, now.phoneLat, now.phoneLon);
+            } else {
+                segMatcher.tick(ms);
+            }
+            // The SEGMENT page comes up by itself when an effort starts (unless
+            // the rider set it to manual), and the panel goes back to where it
+            // was once the result has had its time. Only from the ride
+            // screens: never over a menu, a sheet or the nav prompt.
+            int startedSeg = -1;
+            const bool started = segMatcher.takeStarted(&startedSeg);
+            if (started) segSel = startedSeg;   // a new effort shows itself
+            const int slot = segmentSlot();
+            if (started && slot >= 0 && dash_config::page(slot).autoShow &&
+                (screen == SCREEN_DASH || screen == SCREEN_MAP) &&
+                !powerOverlay && !routes::navPending()) {
+                const bool onIt = screen == SCREEN_DASH && dashPage == slot;
+                if (!onIt) {
+                    // A second effort straight after the first keeps the
+                    // original place to go back to.
+                    if (segReturnPage < 0) {
+                        segReturnMap = screen == SCREEN_MAP;
+                        segReturnPage = dashPage;
+                    }
+                    screen = SCREEN_DASH;
+                    dashPage = slot;
+                }
+            }
+            if (segReturnPage >= 0) {
+                const seg::Phase ph = segMatcher.phase();
+                const bool stillOnIt = screen == SCREEN_DASH && dashPage == slot;
+                if (!stillOnIt) {
+                    segReturnPage = -1;   // the rider moved on: leave them be
+                } else if (ph == seg::IDLE || ph == seg::ARMED) {
+                    if (segReturnPage < dash_config::pageCount()) {
+                        dashPage = segReturnPage;
+                        screen = segReturnMap ? SCREEN_MAP : SCREEN_DASH;
+                        if (screen == SCREEN_DASH &&
+                            dash_config::page(dashPage).kind == DP_MAP)
+                            screen = SCREEN_MAP;
+                    }
+                    segReturnPage = -1;
+                }
+            }
+
+            // Stopwatch buttons pressed in the app (the link's
+            // StopwatchCommand): queued by the link task, run here on the UI
+            // task exactly as the page's own taps, with the same enablement
+            // rules. Each one counts as the rider touching the device (keeps
+            // it awake, repaints the page now); the state change below makes
+            // the link task push a fresh LiveFrame on its next pass.
+            while (unsigned char op = ble_server::takeStopwatchCommand()) {
+                const uint32_t t = millis();
+                bool did = false;
+                if (op == ble_server::LIVE_SW_TOGGLE) {
+                    stopwatch.toggle(t);
+                    did = true;
+                } else if (op == ble_server::LIVE_SW_RESET) {
+                    did = stopwatch.canReset() && stopwatch.reset();
+                } else if (op == ble_server::LIVE_SW_LAP) {
+                    did = stopwatch.canLap() && stopwatch.lap(t);
+                }
+                if (did) noteActivity();
+            }
+
+            // A page the rider moved to in the app's view of the device:
+            // follow it, like the panel's own page button, but only from a
+            // page or the map — never over a menu, sheet, overlay or nav
+            // prompt. An out-of-range slot (a layout the app hasn't synced)
+            // is ignored.
+            {
+                const int want = ble_server::takeShowPage();
+                if (want >= 0 && want < dash_config::pageCount() &&
+                    (screen == SCREEN_DASH || screen == SCREEN_MAP) &&
+                    !powerOverlay && !routes::navPending()) {
+                    const int curSlot = screen == SCREEN_MAP ? mapSlot() : dashPage;
+                    if (want != curSlot) {
+                        dashPage = want;
+                        screen = dash_config::page(want).kind == DP_MAP ? SCREEN_MAP : SCREEN_DASH;
+                        segReturnPage = -1;   // the rider chose: no auto-return
+                        forceDraw = true;
+                    }
+                    noteActivity();
+                }
+            }
+
+            // The page on screen and the stopwatch, for the app's live view
+            // (the phone link's LiveFrames). A copy under a spinlock; the link
+            // task only reads it while the app subscribes to those topics.
+            ble_server::LiveView lv;
+            lv.pageCount = (unsigned char)dash_config::pageCount();
+            if (screen == SCREEN_DASH) {
+                lv.page = (unsigned char)dashPage;
+                lv.screen = 0;
+            } else if (screen == SCREEN_MAP) {
+                lv.page = (unsigned char)mapSlot();
+                lv.screen = 1;
+            }
+            lv.swRunning = stopwatch.running;
+            lv.swAccumMs = stopwatch.accumMs;
+            lv.swStartMs = stopwatch.startMs;
+            lv.swLaps = (unsigned char)stopwatch.lapCount;
+            if (stopwatch.lapCount > 0) {
+                lv.swLastLapEndMs = stopwatch.lapEndMs[stopwatch.lapCount - 1];
+                lv.swLastSplitMs = stopwatch.lapSplitMs(stopwatch.lapCount - 1);
+            }
+            const float swV = stopwatch.currentAvgSpeedKmh();
+            lv.swLapSpeedDkmh = swV < 0 ? 0xFFFF
+                                : (unsigned short)(swV * 10.0f > 65534 ? 65534 : swV * 10.0f + 0.5f);
+            const int swP = stopwatch.currentAvgPowerW();
+            lv.swLapPowerW = swP < 0 ? 0xFFFF : (unsigned short)(swP > 65534 ? 65534 : swP);
+            const int swC = stopwatch.currentAvgCadenceRpm();
+            lv.swLapCadenceRpm = swC < 0 ? 0xFF : (unsigned char)(swC > 254 ? 254 : swC);
+            lv.swShowPower = stopwatch.showPower();
+            lv.swShowCadence = stopwatch.showCadence();
+            for (int r = 0; r < ble_server::LiveView::LIVE_SW_ROWS &&
+                            stopwatch.lapCount - 1 - r >= 0; ++r) {
+                const int i = stopwatch.lapCount - 1 - r;
+                lv.swRowSplitMs[r] = stopwatch.lapSplitMs(i);
+                lv.swRowSpeedDkmh[r] = stopwatch.lapSpeedDkmh[i];
+                lv.swRowPowerW[r] = stopwatch.lapPowerW[i];
+                lv.swRowCadenceRpm[r] = stopwatch.lapCadenceRpm[i];
+                lv.swRows = (unsigned char)(r + 1);
+            }
+            ble_server::publishLiveView(lv);
         }
 
         // Auto-sleep after a quiet period to save battery — a bike computer
         // left on a desk otherwise burns power on GPS + BLE + CPU. Held off
-        // while recording, navigating, moving, or a phone is connected. Wake
-        // with BOOT.
+        // while recording, navigating, moving, a phone is connected, or the
+        // stopwatch is running (powering off would throw its time away).
+        // Wake with BOOT.
         if (autoSleepEnabled && millis() - lastActivityMs > AUTO_SLEEP_MS &&
             !ride_recorder::isRecording() && !routes::navActive() &&
-            !ble_server::isPhoneConnected()) {
+            !stopwatch.running && !segMatcher.busy() &&
+            !ble_server::isPhoneConnected() && !ble_server::linkPending()) {
             uint8_t* fb = epdc_framebuffer();
             shutdownDevice(fb, "auto-sleep (idle timeout)");   // does not return
         }
@@ -2542,6 +3836,7 @@ void task(void*) {
                     } else if (bootLow > 1 && !bootLong && !powerOverlay &&
                                millis() - bootDownAt > 1500) {
                         bootLong = true;
+                        sheetKind = SHEET_POWER;
                         powerOverlay = true;       // hold -> power dialog
                     }
                 } else {
@@ -2666,6 +3961,77 @@ void task(void*) {
                     forceDraw = true;
             }
         }
+        // Same for the WORKOUT page: a rescan finishing, a tapped workout
+        // landing (or failing), the app loading or unloading one.
+        {
+            static uint32_t lastWorkoutVersion = 0;
+            uint32_t wv = workout_service::version();
+            if (wv != lastWorkoutVersion) {
+                lastWorkoutVersion = wv;
+                if (screen == SCREEN_DASH &&
+                    dash_config::page(dashPage).kind == DP_WORKOUT)
+                    forceDraw = true;
+            }
+        }
+
+        // A running STOPWATCH repaints when its displayed second turns over,
+        // not on the free-running 1 Hz tick: that tick drifts against the
+        // clock's own start, so now and then a second would be skipped on
+        // the glass. Still one repaint a second, just in step.
+        {
+            static uint32_t lastStopwatchSec = UINT32_MAX;
+            if (screen == SCREEN_DASH && stopwatch.running &&
+                dash_config::page(dashPage).kind == DP_STOPWATCH) {
+                uint32_t sec = stopwatch.elapsedMs(millis()) / 1000;
+                if (sec != lastStopwatchSec) {
+                    lastStopwatchSec = sec;
+                    forceDraw = true;
+                }
+            }
+        }
+
+        // The SEGMENT page during an effort: in step with its clock, like the
+        // stopwatch above. Any other change of what it shows (armed, done,
+        // the result lapsing, a new nearest segment) repaints too.
+        {
+            static uint32_t lastSegSec = UINT32_MAX;
+            static int lastSegPhase = -1;
+            if (screen == SCREEN_DASH &&
+                dash_config::page(dashPage).kind == DP_SEGMENT) {
+                // The shown segment, its phase and place in the list: any
+                // change of those repaints, as does its clock's second.
+                static int lastSegKey = -1;
+                seg::View v;
+                int list[seg::MAX_LIST], n = 0;
+                segSelectedView(millis(), v, list, n);
+                const seg::Phase ph = v.phase;
+                const uint32_t sec = ph == seg::ACTIVE ? v.elapsedMs / 1000 : 0;
+                const int key = (v.segIndex + 1) * 1000 + v.listPos * 32 + v.listCount;
+                if (sec != lastSegSec || (int)ph != lastSegPhase || key != lastSegKey) {
+                    lastSegSec = sec;
+                    lastSegPhase = (int)ph;
+                    lastSegKey = key;
+                    forceDraw = true;
+                }
+            }
+        }
+
+        // A private-channel message pops up on its arrival and goes again
+        // after MESH_NOTICE_MS; both ends are a repaint.
+        {
+            mesh_service::Notice n;
+            if (mesh_service::latestNotice(n) && n.seq != noticeSeq) {
+                noticeSeq = n.seq;
+                notice = n;
+                noticeUp = true;
+                noticeUntilMs = millis() + MESH_NOTICE_MS;
+                forceDraw = true;
+                diag::log("ui: mesh notice from %s on %s", n.from, n.channelName);
+            } else if (noticeUp && (int32_t)(millis() - noticeUntilMs) >= 0) {
+                noticeUp = false;
+                forceDraw = true;
+            }
+        }
 
         bool navPrompt = routes::navPending();
         if (navPrompt && !lastNavPrompt) navPromptShownAt = millis();
@@ -2732,6 +4098,7 @@ void task(void*) {
             s.showOffline = settings::showOffline();
             s.routeActive = routes::active();
             s.routeRemainingKm = routes::remainingKm();
+            s.sdCard = ride_recorder::sdCardState();
             // Swap to a downloaded map that covers where we are, if one exists.
             // Not while a host computer owns the SD card.
             if (s.everHadFix && !usb_storage::hostActive())
@@ -2739,6 +4106,7 @@ void task(void*) {
             uint8_t* fb = epdc_framebuffer();
             memset(fb, 0xFF, epd_width() / 2 * epd_height());
             bandDrawnThisFrame = false;
+            bool pickerThisFrame = false;   // set by the WORKOUT page below
             // While the "Start navigation?" prompt is up, the base screen shows
             // the whole route fitted so it can be recognized before accepting.
             if (navPrompt && !powerOverlay) {
@@ -2764,38 +4132,70 @@ void task(void*) {
                         // Advance the position locally while playing — the
                         // phone only reports on state changes, and a frozen
                         // bar under a playing track reads as a hang.
+                        // Same position the app's live MUSIC record carries
+                        // (MediaState::positionMs), so the two bars agree.
                         MediaState m = media::get();
-                        if (m.present && m.playing && m.durSec > 0) {
-                            uint32_t adv = (millis() - m.posAtMs) / 1000;
-                            m.posSec = (m.posSec + adv > m.durSec)
-                                           ? m.durSec
-                                           : (uint16_t)(m.posSec + adv);
+                        if (m.present) {
+                            const uint32_t p = m.positionMs(millis()) / 1000;
+                            m.posSec = p > 0xFFFF ? 0xFFFF : (uint16_t)p;
                         }
                         ui_render_media(s, m, fb);
                     } else if (pg.kind == DP_WORKOUT) {
                         WorkoutView wv;
                         workout_service::view(wv);
                         if (!wv.loaded) workoutAllOpen = false;
-                        if (workoutAllOpen)
+                        if (!wv.loaded && !workoutPick)
+                            workoutPick = (WorkoutPickPage*)heap_caps_calloc(
+                                1, sizeof(WorkoutPickPage), MALLOC_CAP_SPIRAM);
+                        if (!wv.loaded && workoutPick) {
+                            // The picker appearing (page opened, Back, the
+                            // app unloading) rescans: the card may have
+                            // changed since the list was read.
+                            if (!workoutPickShown) {
+                                workout_service::requestListRefresh();
+                                workoutPickIdx = 0;
+                            }
+                            pickerThisFrame = true;
+                            WorkoutPickPage& p = *workoutPick;
+                            workout_service::listPage(workoutPickIdx, p);
+                            if (p.count == 0 && p.total > 0) {
+                                // The list shrank under the page we were on.
+                                workoutPickIdx =
+                                    (p.total - 1) / WORKOUT_PICK_ROWS;
+                                workout_service::listPage(workoutPickIdx, p);
+                            }
+                            ui_render_workout_picker(s, p, fb);
+                        } else if (workoutAllOpen)
                             ui_render_workout_list(s, wv, workoutListPage, fb);
                         else
                             ui_render_workout(s, wv, fb);
+                    } else if (pg.kind == DP_STOPWATCH) {
+                        ui_render_stopwatch(s, stopwatch, millis(), fb);
+                    } else if (pg.kind == DP_SEGMENT) {
+                        seg::View v;
+                        int list[seg::MAX_LIST], n = 0;
+                        segSelectedView(millis(), v, list, n);
+                        ui_render_segment(s, v, fb);
                     } else {
-                        // Compact hero whenever a banner (turn OR pause) owns
+                        // Compact hero whenever a banner (turn, pause or message) owns
                         // the band, so no field hides underneath it.
                         ui_render_dashboard(s,
-                                            routes::navActive() || s.ridePaused,
+                                            routes::navActive() || s.ridePaused ||
+                                                meshNoticeShown(),
                                             pg.layout, fb);
                     }
-                    // Field pages carry the banners as fixtures; music
-                    // and workout are dense layouts the band would bury, so
-                    // the turn cue only POPS UP when a turn approaches
-                    // (500 m ~ a minute of warning) and the pause stays in
-                    // their status bar.
-                    const bool densePage =
-                        pg.kind == DP_MUSIC || pg.kind == DP_WORKOUT;
+                    // Field pages carry the banners as fixtures; music,
+                    // workout and stopwatch are dense layouts the band would
+                    // bury, so the turn cue only POPS UP when a turn
+                    // approaches (500 m ~ a minute of warning) and the pause
+                    // stays in their status bar.
+                    const bool densePage = pg.kind == DP_MUSIC ||
+                                           pg.kind == DP_WORKOUT ||
+                                           pg.kind == DP_STOPWATCH ||
+                                           pg.kind == DP_SEGMENT;
                     drawNavBanner(fb, densePage ? 500.0f : 0);
                     if (pg.kind == DP_FIELDS) drawPauseBanner(s, fb);
+                    drawMeshNotice(fb);
                     break;
                 }
                 case SCREEN_MAP: renderMapScreen(s, fb); break;
@@ -2810,16 +4210,40 @@ void task(void*) {
                     m.recording = s.recording;
                     m.gpsReady = s.gpsFix && s.timeValid;
                     m.sdOk = ride_recorder::sdMounted();
-                    m.rideCount = ride_recorder::rideCount();
-                    m.sdFreeMB = ride_recorder::sdFreeMB();
+                    // Card numbers, read on arrival, when a ride starts or
+                    // stops, and every 30 s — not on every 1 Hz redraw. Each
+                    // read is SD work under sdLock, in the pass the rider's
+                    // tap is waiting behind; nothing else changes them while
+                    // the Menu is up.
+                    static int cachedRides = 0;
+                    static uint32_t cachedFreeMB = 0, cardReadAt = 0;
+                    static bool cardRead = false, cardRecording = false;
+                    if (m.sdOk && (!cardRead || prevScreen != SCREEN_MENU ||
+                                   cardRecording != s.recording ||
+                                   millis() - cardReadAt > 30000)) {
+                        cachedRides = ride_recorder::rideCount();
+                        cachedFreeMB = ride_recorder::sdFreeMB();
+                        cardReadAt = millis();
+                        cardRecording = s.recording;
+                        cardRead = true;
+                    } else if (!m.sdOk) {
+                        cardRead = false;   // re-read when the card comes back
+                    }
+                    m.rideCount = cachedRides;
+                    m.sdFreeMB = cachedFreeMB;
                     m.hr = s.hrConnected;
                     m.pwr = s.powerConnected;
                     m.cad = s.cadenceConnected;
+                    m.spd = s.speedSensorConnected &&
+                            speed_source::sensorFresh(s, millis());
                     m.radar = s.radar.connected;
                     m.batteryPercent = s.batteryPercent;
                     m.rideDistanceM = s.distanceM;
                     m.rideElapsedS = s.elapsedS;
                     m.useMiles = s.useMiles;
+                    m.phonePaired = ble_server::phonePaired();
+                    snprintf(m.phoneName, sizeof(m.phoneName), "%s",
+                             ble_server::pairedPhoneName());
                     if (routes::active()) {
                         snprintf(m.routeLine, sizeof(m.routeLine),
                                  "%s · %.1f %s left", routes::activeName(),
@@ -2830,7 +4254,7 @@ void task(void*) {
                                  "no route loaded");
                     }
                     ui_render_menu(m, fb);
-                    ui::statusBar(s, fb, "MENU");
+                    ui::statusBar(s, fb);
                     break;
                 }
                 case SCREEN_SENSORS:
@@ -2838,11 +4262,7 @@ void task(void*) {
                 case SCREEN_HISTORY:
                 case SCREEN_DIRECTIONS:
                     renderListScreen(fb);
-                    ui::statusBar(s, fb,
-                                  screen == SCREEN_SENSORS    ? "SENSORS"
-                                  : screen == SCREEN_ROUTES   ? "NAVIGATE"
-                                  : screen == SCREEN_HISTORY  ? "RIDES"
-                                                              : "DIRECTIONS");
+                    ui::statusBar(s, fb);
                     break;
                 case SCREEN_SETTINGS: {
                     // Mesh state comes from the SERVICE, not settings: the tap
@@ -2858,9 +4278,13 @@ void task(void*) {
                                     settings::usbDrive(),
                                     mesh_service::enabled()};
                     ui_render_settings(si, fb);
-                    ui::statusBar(s, fb, "SETTINGS");
+                    ui::statusBar(s, fb);
                     break;
                 }
+                case SCREEN_MAPLAYERS:
+                    ui_render_map_layers(settings::mapLayers(), fb);
+                    ui::statusBar(s, fb);
+                    break;
                 case SCREEN_GPSDEBUG: {
                     GpsDebug d;
                     gps_service::getDebug(d);
@@ -2886,16 +4310,28 @@ void task(void*) {
                     v.second = d.second;
                     v.useMiles = settings::useMiles();
                     ui_render_gps_debug(v, fb);
-                    ui::statusBar(s, fb, "GPS DEBUG");
+                    ui::statusBar(s, fb);
                     break;
                 }
             }
-            if (powerOverlay) ui_render_power_sheet(s.recording, fb);
+            if (powerOverlay) {
+                if (sheetKind == SHEET_UNPAIR)
+                    ui_render_unpair_sheet(ble_server::phonePaired(),
+                                           ble_server::pairedPhoneName(),
+                                           ble_server::pairedPhoneCount(), fb);
+                else
+                    ui_render_power_sheet(s.recording, fb);
+            }
+            }  // end else (normal screens)
             // Pairing code sheet sits over everything — the phone's dialog is
-            // modal on its side too.
+            // modal on its side too. Outside the branch above, so it covers
+            // the "Start navigation?" prompt as well: a code the rider can't
+            // see is a pairing that can't finish.
             if (unsigned int pc = ble_server::pairingCode())
                 ui_render_pairing(pc, fb);
-            }  // end else (normal screens)
+            // Leaving the picker (another page, a menu, a workout loading)
+            // re-arms its rescan-on-appear.
+            workoutPickShown = pickerThisFrame;
             // These three classified the frame so refresh() could pick a waveform.
             // The driver picks its own now (see refresh()), so they are inert — kept
             // because they document which screens are pure black/white and which
@@ -2959,16 +4395,36 @@ void task(void*) {
             const bool bandCleared = prevBand && !bandDrawnThisFrame;
             prevBand = bandDrawnThisFrame;
 
-            refresh(screenChanged, fastInPage, listFast, wantClean,
-                    navPromptAppearing,
-                    mapTransition || tonedTransition || dashPageFlip ||
-                        bandCleared);
+            hardClearToned = tonedTransition;
+            // Only changed pixels are driven, so what stays black between two screens
+            // keeps its old history and shows inside anything solid on the new one:
+            // settings toggles in the start button, for one. A scrub takes every pixel
+            // in the changed area through white, so on the scan path any change of
+            // screen earns one, not just the transitions listed above.
+            const bool scanScrub = epdc_scan_enabled() && screen != prevScreen;
+            // A zoom replaces the whole map without changing screen, and the water's
+            // dots that stay black show the old roads. Only the water needs it, so only
+            // the water gets it: the rest of the map changes in place. Done with once a
+            // frame that knows where its water is has gone out, since a touch can drop
+            // the frame that carried the zoom and a partial one has no layer to ask.
+            static float scrubbedMpp = 0.0f;
+            const bool zoomed = screen == SCREEN_MAP && mapMpp != scrubbedMpp;
+            scrubBits = zoomed && epdc_scan_enabled() ? mapFrameWater : nullptr;
+            const bool scrubbing = scrubBits != nullptr;
+            const bool painted = refresh(screenChanged, fastInPage, listFast, wantClean,
+                                         navPromptAppearing,
+                                         mapTransition || tonedTransition || dashPageFlip ||
+                                             bandCleared || scanScrub);
+            if (painted && scrubbing) scrubbedMpp = mapMpp;
+            scrubBits = nullptr;
         }
 
         // The epdiy path managed panel rails by hand here — poweron before an
         // update, and a 1.5 s keep-alive so successive taps skipped the ~36 ms
         // power-up. EPD_Painter owns its rails around each paint, so there is
         // nothing to release.
+
+        mapPrerenderStep();
 
         // Block until an input interrupt or a redraw request, with a fallback
         // tick that still satisfies the slowest thing the loop owes anyone (the

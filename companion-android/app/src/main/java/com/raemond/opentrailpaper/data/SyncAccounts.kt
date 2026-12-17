@@ -16,13 +16,14 @@ import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 import com.raemond.opentrailpaper.BuildConfig
+import com.raemond.opentrailpaper.map.DebugEndpoints
+import com.raemond.opentrailpaper.transfer.TransferCenter
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
-import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.SecureRandom
@@ -61,19 +62,13 @@ object SyncAccounts {
         }
     }
 
-    data class Tokens(
-        val accessToken: String,
-        val refreshToken: String?,
-        val expiresAt: Long?,          // unix seconds; null = does not expire
-        val athleteName: String?,
-    ) {
-        val expiresSoon get() = expiresAt != null && System.currentTimeMillis() / 1000 > expiresAt - 300
-    }
+    /** Public address of the service, from BuildConfig (local.properties `sync.url` or CI); a debug build's stand-in (DebugEndpoints). */
+    val serviceUrl: String?
+        get() = (DebugEndpoints.syncServiceUrl ?: BuildConfig.SYNC_SERVICE_URL).trim().takeIf { it.startsWith("http") }?.trimEnd('/')
 
-    class SyncException(message: String) : IOException(message)
-
-    /** Public address of the service, from BuildConfig (local.properties `sync.url` or CI). */
-    val serviceUrl: String? = BuildConfig.SYNC_SERVICE_URL.trim().takeIf { it.startsWith("http") }?.trimEnd('/')
+    /** The providers' API origins; a debug build may point them at stand-ins (DebugEndpoints). */
+    private val strava: String get() = DebugEndpoints.stravaOrigin ?: "https://www.strava.com"
+    private val intervals: String get() = DebugEndpoints.intervalsOrigin ?: "https://intervals.icu"
     val isConfigured get() = serviceUrl != null
     const val CALLBACK_SCHEME = "opentrailpaper"
     const val RETURN_PATH_PREFIX = "/app/sync/"
@@ -85,7 +80,7 @@ object SyncAccounts {
     private lateinit var prefs: SharedPreferences
 
     /** Compose-observable copies of what the store holds. */
-    val tokens = mutableStateMapOf<Provider, Tokens>()
+    val tokens = mutableStateMapOf<Provider, SyncTokens>()
     var busy by mutableStateOf<Provider?>(null)
         private set
     private var lastErrorState by mutableStateOf<String?>(null)
@@ -202,11 +197,14 @@ object SyncAccounts {
             val athlete = json.optJSONObject("athlete")
             store(
                 p,
-                Tokens(
+                SyncTokens(
                     accessToken = access,
                     refreshToken = json.optString("refresh_token").takeIf { it.isNotEmpty() },
                     expiresAt = if (json.has("expires_at")) json.optLong("expires_at") else null,
                     athleteName = athlete?.optString("name")?.takeIf { it.isNotEmpty() },
+                    // Intervals' ids are strings ("i123"); only Strava's are used.
+                    athleteId = athlete?.optLong("id")?.takeIf { it > 0 },
+                    scope = json.optString("scope").takeIf { it.isNotEmpty() },
                 ),
             )
         } catch (e: Exception) {
@@ -224,15 +222,18 @@ object SyncAccounts {
 
     suspend fun disconnect(p: Provider) {
         val t = tokens[p] ?: run { store(p, null); return }
+        // A live token, so the revoke below is not refused for having expired.
+        val access = runCatching { withContext(Dispatchers.IO) { keepers.getValue(p).accessToken() } }
+            .getOrDefault(t.accessToken)
         store(p, null)
         // Best effort: tell the provider too, so the app disappears from its list.
         when (p) {
             Provider.STRAVA -> runCatching {
-                postJson("/v1/auth/strava/revoke", JSONObject().put("access_token", t.accessToken))
+                postJson("/v1/auth/strava/revoke", JSONObject().put("access_token", access))
             }
             Provider.INTERVALS -> runCatching {
                 withContext(Dispatchers.IO) {
-                    finish(open("https://intervals.icu/api/v1/disconnect-app", "DELETE", t.accessToken))
+                    finish(open("$intervals/api/v1/disconnect-app", "DELETE", access))
                 }
             }
             Provider.RIDEWITHGPS -> Unit
@@ -241,23 +242,36 @@ object SyncAccounts {
 
     // --- tokens ---------------------------------------------------------------
 
-    private suspend fun accessToken(p: Provider): String {
-        var t = tokens[p] ?: throw SyncException("Not connected.")
-        if (t.expiresSoon && p == Provider.STRAVA && t.refreshToken != null) {
-            val json = postJson("/v1/auth/strava/refresh", JSONObject().put("refresh_token", t.refreshToken))
-            val a = json.optString("access_token").takeIf { it.isNotEmpty() }
-                ?: throw SyncException("Sign-in expired. Disconnect and connect again.")
-            t = t.copy(
-                accessToken = a,
-                refreshToken = json.optString("refresh_token").takeIf { it.isNotEmpty() } ?: t.refreshToken,
-                expiresAt = if (json.has("expires_at")) json.optLong("expires_at") else null,
-            )
-            store(p, t)
-        }
-        return t.accessToken
+    /**
+     * One [TokenKeeper] per account: refreshes ahead of expiry, saves rotated
+     * refresh tokens, retries a 401 once. Intervals.icu tokens never expire;
+     * RideWithGPS ones only refresh if RWGPS ever issued a refresh token.
+     */
+    private val keepers: Map<Provider, TokenKeeper> = Provider.entries.associateWith { p ->
+        TokenKeeper(
+            title = p.title,
+            current = { tokens[p] },
+            save = { store(p, it) },
+            refresher = if (p == Provider.INTERVALS) null else refresherFor(p),
+        )
     }
 
-    private fun store(p: Provider, t: Tokens?) {
+    private fun refresherFor(p: Provider): suspend (String) -> SyncTokens = { rt -> refresh(p, rt) }
+
+    /** The service holds the client secret, so it does the refresh (POST /v1/auth/<p>/refresh). */
+    private suspend fun refresh(p: Provider, refreshToken: String): SyncTokens {
+        val json = postJson("/v1/auth/${p.id}/refresh", JSONObject().put("refresh_token", refreshToken))
+        val access = json.optString("access_token").takeIf { it.isNotEmpty() }
+            ?: throw SyncException("${p.title} did not renew the sign-in. Try again in a few minutes.")
+        return SyncTokens(
+            accessToken = access,
+            refreshToken = json.optString("refresh_token").takeIf { it.isNotEmpty() },
+            expiresAt = if (json.isNull("expires_at")) null else json.optLong("expires_at"),
+            athleteName = null,
+        )
+    }
+
+    private fun store(p: Provider, t: SyncTokens?) {
         prefs.edit().apply {
             if (t == null) remove(p.id) else putString(
                 p.id,
@@ -266,44 +280,76 @@ object SyncAccounts {
                     .put("refresh", t.refreshToken)
                     .put("exp", t.expiresAt)
                     .put("name", t.athleteName)
+                    .put("aid", t.athleteId)
+                    .put("scope", t.scope)
                     .toString(),
             )
         }.apply()
         if (t == null) tokens.remove(p) else tokens[p] = t
     }
 
-    private fun read(p: Provider): Tokens? {
+    private fun read(p: Provider): SyncTokens? {
         val s = prefs.getString(p.id, null) ?: return null
         return runCatching {
             val j = JSONObject(s)
-            Tokens(
+            SyncTokens(
                 accessToken = j.getString("access"),
                 refreshToken = j.optString("refresh").takeIf { it.isNotEmpty() },
                 expiresAt = if (j.isNull("exp")) null else j.optLong("exp"),
                 athleteName = j.optString("name").takeIf { it.isNotEmpty() },
+                athleteId = if (j.isNull("aid")) null else j.optLong("aid"),
+                scope = j.optString("scope").takeIf { it.isNotEmpty() },
             )
         }.getOrNull()
     }
 
     // --- uploads --------------------------------------------------------------
 
-    /** Uploads a .fit; returns a short status line for the UI. */
-    suspend fun upload(file: File, to: Provider, name: String): String = withContext(Dispatchers.IO) {
-        val token = accessToken(to)
+    /**
+     * Uploads a .fit; returns a short status line for the UI. Reported to
+     * TransferCenter, whose foreground service keeps it going if the rider
+     * leaves the app.
+     */
+    suspend fun upload(file: File, to: Provider, name: String): String {
+        val id = "cloud.${to.id}.${file.name}"
+        TransferCenter.begin(
+            id, TransferCenter.Kind.CLOUD_UPLOAD, "Uploading to ${to.title}", detail = name,
+            total = file.length(), ble = false, network = true,
+        )
+        return try {
+            performUpload(file, to, name, id).also {
+                TransferCenter.finish(id, success = true, message = it)
+            }
+        } catch (e: Exception) {
+            TransferCenter.finish(id, success = false, message = e.message ?: "Upload failed")
+            throw e
+        }
+    }
+
+    private suspend fun performUpload(
+        file: File,
+        to: Provider,
+        name: String,
+        tid: String,
+    ): String = withContext(Dispatchers.IO) {
+        val keeper = keepers.getValue(to)
         when (to) {
             Provider.STRAVA -> {
-                val json = multipart(
-                    "https://www.strava.com/api/v3/uploads", token,
-                    fields = mapOf("data_type" to "fit", "name" to name), file = file,
-                )
-                json.optString("error").takeIf { it.isNotEmpty() }?.let { throw SyncException(it) }
+                val json = keeper.authorized { token ->
+                    multipart(
+                        "$strava/api/v3/uploads", token,
+                        fields = mapOf("data_type" to "fit", "name" to name), file = file, progress = tid,
+                    )
+                }
+                json.stravaError()?.let { throw SyncException(it) }
                 val id = json.optLong("id", 0)
                 if (id == 0L) return@withContext "Uploaded to Strava."
+                TransferCenter.update(tid, detail = "Processing on Strava…", indeterminate = true)
                 // Strava processes asynchronously: poll briefly for the activity id.
                 repeat(8) {
                     delay(1500)
-                    val st = getJson("https://www.strava.com/api/v3/uploads/$id", token)
-                    st.optString("error").takeIf { it.isNotEmpty() }?.let { throw SyncException(it) }
+                    val st = keeper.authorized { token -> getJson("$strava/api/v3/uploads/$id", token) }
+                    st.stravaError()?.let { throw SyncException(it) }
                     val act = st.optLong("activity_id", 0)
                     if (act != 0L) return@withContext "Uploaded: strava.com/activities/$act"
                 }
@@ -313,12 +359,12 @@ object SyncAccounts {
                 // Athlete "0" is the bearer's own athlete. device_name is what the
                 // activity shows as recorded on; external_id lets Intervals spot a
                 // re-upload of the same ride (it also matches by content).
-                val url = Uri.parse("https://intervals.icu/api/v1/athlete/0/activities").buildUpon()
+                val url = Uri.parse("$intervals/api/v1/athlete/0/activities").buildUpon()
                     .appendQueryParameter("name", name)
                     .appendQueryParameter("device_name", "OpenTrailPaper")
                     .appendQueryParameter("external_id", "otp-${file.name}")
                     .build().toString()
-                val json = multipart(url, token, fields = emptyMap(), file = file)
+                val json = keeper.authorized { token -> multipart(url, token, fields = emptyMap(), file = file, progress = tid) }
                 // 201 created / 200 duplicate; either way activities[0].id (or id).
                 val first = json.optJSONArray("activities")?.optJSONObject(0) ?: json
                 val id = first.optString("id")
@@ -326,10 +372,143 @@ object SyncAccounts {
             }
             Provider.RIDEWITHGPS -> {
                 val base = serviceUrl ?: throw SyncException("This build has no sync service configured.")
-                val json = multipart("$base/v1/rwgps/trips", token, fields = mapOf("trip[name]" to name), file = file)
+                val json = keeper.authorized { token ->
+                    multipart("$base/v1/rwgps/trips", token, fields = mapOf("trip[name]" to name), file = file, progress = tid)
+                }
                 val id = json.optJSONObject("trip")?.optLong("id", 0) ?: 0
                 if (id != 0L) "Uploaded: ridewithgps.com/trips/$id" else "Uploaded to RideWithGPS."
             }
+        }
+    }
+
+    // --- routes ---------------------------------------------------------------
+
+    /** The accounts that have saved routes to import (Intervals.icu has none). */
+    val routeProviders = listOf(Provider.STRAVA, Provider.RIDEWITHGPS)
+
+    /**
+     * One page (from 1) of the rider's saved routes. Strava straight from the
+     * phone with the bearer token; RideWithGPS through the service, which adds
+     * the API key. Both through [TokenKeeper], so an expired token is refreshed
+     * and a dead sign-in comes back as [SyncSignedOutException].
+     */
+    suspend fun routes(p: Provider, page: Int): CloudRoutePage = withContext(Dispatchers.IO) {
+        val keeper = keepers[p]?.takeIf { isConnected(p) } ?: throw SyncException("Connect ${p.title} in Settings first.")
+        when (p) {
+            Provider.STRAVA -> {
+                val athlete = stravaAthleteId(keeper)
+                val text = routeCall(p) {
+                    keeper.authorized { token ->
+                        getText(
+                            "$strava/api/v3/athletes/$athlete/routes" +
+                                "?page=$page&per_page=${CloudRoutes.STRAVA_PAGE_SIZE}",
+                            token,
+                        )
+                    }
+                }
+                CloudRoutes.parseStrava(text, page)
+            }
+            Provider.RIDEWITHGPS -> {
+                val base = serviceUrl ?: throw SyncException("This build has no sync service configured.")
+                CloudRoutes.parseRwgps(routeCall(p) { keeper.authorized { getText("$base/v1/rwgps/routes?page=$page", it) } })
+            }
+            Provider.INTERVALS -> throw SyncException("Intervals.icu has no saved routes.")
+        }
+    }
+
+    /** The route as GPX text, for [RouteImport.importGpx]. */
+    suspend fun routeGpx(p: Provider, route: CloudRoute): String = withContext(Dispatchers.IO) {
+        val keeper = keepers[p]?.takeIf { isConnected(p) } ?: throw SyncException("Connect ${p.title} in Settings first.")
+        val id = Uri.encode(route.id)
+        when (p) {
+            Provider.STRAVA -> routeCall(p) {
+                keeper.authorized { getText("$strava/api/v3/routes/$id/export_gpx", it, accept = "application/gpx+xml") }
+            }
+            Provider.RIDEWITHGPS -> {
+                val base = serviceUrl ?: throw SyncException("This build has no sync service configured.")
+                routeCall(p) { keeper.authorized { getText("$base/v1/rwgps/routes/$id/gpx", it, accept = "application/gpx+xml") } }
+            }
+            Provider.INTERVALS -> throw SyncException("Intervals.icu has no saved routes.")
+        }
+    }
+
+    // --- segments --------------------------------------------------------------
+
+    /** Every starred segment (up to [StravaSegments.MAX_PAGES] pages), in Strava's order. */
+    suspend fun starredSegments(): List<StarredSegment> = withContext(Dispatchers.IO) {
+        val keeper = keepers[Provider.STRAVA]?.takeIf { isConnected(Provider.STRAVA) }
+            ?: throw SyncException("Connect Strava in Settings first.")
+        val out = ArrayList<StarredSegment>()
+        var page: Int? = 1
+        while (page != null && page <= StravaSegments.MAX_PAGES) {
+            val p = page
+            val text = try {
+                keeper.authorized {
+                    getText("$strava/api/v3/segments/starred?page=$p&per_page=${StravaSegments.PAGE_SIZE}", it)
+                }
+            } catch (e: SyncHttpException) {
+                if (e.code == 403) {
+                    throw SyncSignedOutException(
+                        "Strava did not allow reading segments with this sign-in. Disconnect and connect Strava again in Settings.",
+                    )
+                }
+                throw e
+            }
+            val parsed = StravaSegments.parseStarred(text, p)
+            out += parsed.segments
+            page = parsed.nextPage
+        }
+        out
+    }
+
+    /**
+     * One segment's full polyline (and the PR, from the detail's stats). Raw
+     * errors: the sync decides what a 404 (skip it) or a 429 (stop and send
+     * what it has) means for the set.
+     */
+    suspend fun segmentDetail(id: Long): Pair<String?, Int?> = withContext(Dispatchers.IO) {
+        val keeper = keepers[Provider.STRAVA]?.takeIf { isConnected(Provider.STRAVA) }
+            ?: throw SyncException("Connect Strava in Settings first.")
+        StravaSegments.parseDetail(keeper.authorized { getText("$strava/api/v3/segments/$id", it) })
+    }
+
+    /**
+     * One segment's line with its altitude (GET /segments/{id}/streams); null
+     * when Strava sent no usable latlng. Raw errors, like [segmentDetail].
+     */
+    suspend fun segmentStreams(id: Long): Pair<List<LatLon>, List<Double>?>? = withContext(Dispatchers.IO) {
+        val keeper = keepers[Provider.STRAVA]?.takeIf { isConnected(Provider.STRAVA) }
+            ?: throw SyncException("Connect Strava in Settings first.")
+        StravaSegments.parseStreams(
+            keeper.authorized {
+                getText("$strava/api/v3/segments/$id/streams?keys=latlng,altitude,distance&key_by_type=true", it)
+            },
+        )
+    }
+
+    /**
+     * Strava lists routes by athlete id. Kept from the sign-in since route
+     * import; an account connected before that looks it up once (GET /athlete).
+     */
+    private suspend fun stravaAthleteId(keeper: TokenKeeper): Long {
+        tokens[Provider.STRAVA]?.athleteId?.let { return it }
+        val me = routeCall(Provider.STRAVA) { keeper.authorized { getJson("$strava/api/v3/athlete", it) } }
+        val id = me.optLong("id").takeIf { it > 0 } ?: throw SyncException("Strava did not say which athlete this is.")
+        tokens[Provider.STRAVA]?.let { store(Provider.STRAVA, it.copy(athleteId = id)) }
+        return id
+    }
+
+    /** Route-specific wording for what a provider's refusal means here. */
+    private suspend fun <R> routeCall(p: Provider, call: suspend () -> R): R = try {
+        call()
+    } catch (e: SyncHttpException) {
+        throw when (e.code) {
+            // Strava's answer to a token without the scope a private route needs.
+            403 -> SyncSignedOutException(
+                "${p.title} did not allow reading routes with this sign-in. Disconnect and connect ${p.title} again in Settings.",
+            )
+            404 -> SyncException("That route is no longer on ${p.title}.")
+            else -> e
         }
     }
 
@@ -346,7 +525,20 @@ object SyncAccounts {
 
     private suspend fun getJson(url: String, token: String): JSONObject = finish(open(url, "GET", token))
 
-    private suspend fun multipart(url: String, token: String, fields: Map<String, String>, file: File): JSONObject {
+    private suspend fun getText(url: String, token: String, accept: String = "application/json"): String {
+        val c = open(url, "GET", token)
+        c.setRequestProperty("Accept", accept)
+        return finishText(c)
+    }
+
+    /** [progress] names a TransferCenter entry to report the file's bytes to. */
+    private suspend fun multipart(
+        url: String,
+        token: String,
+        fields: Map<String, String>,
+        file: File,
+        progress: String? = null,
+    ): JSONObject {
         val boundary = "otp-" + System.nanoTime()
         val c = open(url, "POST", token)
         c.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
@@ -364,7 +556,17 @@ object SyncAccounts {
             line("Content-Disposition: form-data; name=\"file\"; filename=\"${file.name}\"")
             line("Content-Type: application/octet-stream")
             line("")
-            file.inputStream().use { it.copyTo(out) }
+            file.inputStream().use { input ->
+                val buf = ByteArray(16 * 1024)
+                var sent = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    sent += n
+                    if (progress != null) TransferCenter.update(progress, completed = sent)
+                }
+            }
             line("")
             line("--$boundary--")
         }
@@ -391,18 +593,30 @@ object SyncAccounts {
         return c
     }
 
-    private fun finish(c: HttpURLConnection): JSONObject {
+    private fun finish(c: HttpURLConnection): JSONObject =
+        finishText(c).let { text -> runCatching { JSONObject(text) }.getOrElse { JSONObject() } }
+
+    private fun finishText(c: HttpURLConnection): String {
         val code = c.responseCode
         val text = (if (code in 200..299) c.inputStream else c.errorStream)
             ?.bufferedReader()?.use { it.readText() } ?: ""
         c.disconnect()
-        val json = runCatching { JSONObject(text) }.getOrElse { JSONObject() }
         if (code !in 200..299) {
-            if (code == 401) throw SyncException("Signed out by the provider. Disconnect and connect again.")
-            val msg = json.optString("error").ifEmpty { json.optString("message").ifEmpty { text.take(120) } }
-            throw SyncException("Server error $code: $msg")
+            Log.w(TAG, "${c.requestMethod} ${c.url.host}${c.url.path}: HTTP $code ${text.take(300)}")
+            val reason = runCatching { JSONObject(text).optString("reason") }.getOrNull()?.takeIf { it.isNotEmpty() }
+            throw SyncHttpException(code, SyncErrors.describe(code, text, who(c.url.host)), reason)
         }
-        return json
+        return text
+    }
+
+    /** Who answered, for error wording: our service, or a provider by name. */
+    private fun who(host: String?): String = when {
+        host == null -> SyncErrors.SERVICE
+        host == serviceHost -> SyncErrors.SERVICE
+        host?.endsWith("strava.com") == true -> Provider.STRAVA.title
+        host?.endsWith("intervals.icu") == true -> Provider.INTERVALS.title
+        host?.endsWith("ridewithgps.com") == true -> Provider.RIDEWITHGPS.title
+        else -> host ?: SyncErrors.SERVICE
     }
 
     private fun randomState(): String {
@@ -410,3 +624,10 @@ object SyncAccounts {
         return Base64.encodeToString(b, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
     }
 }
+
+/**
+ * Strava's upload `error`, or null while all is well. Strava sends the field
+ * as JSON null, which org.json's optString turns into the string "null".
+ */
+private fun JSONObject.stravaError(): String? =
+    if (isNull("error")) null else optString("error").takeIf { it.isNotEmpty() }

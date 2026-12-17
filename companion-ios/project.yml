@@ -6,8 +6,8 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "0.5"
-    CURRENT_PROJECT_VERSION: "13"
+    MARKETING_VERSION: "1.4"
+    CURRENT_PROJECT_VERSION: "18"
     SWIFT_VERSION: "5.0"
     DEVELOPMENT_TEAM: "G5JFC849XY"
     CODE_SIGN_STYLE: Automatic
@@ -15,6 +15,10 @@ settings:
     # for Strava / RideWithGPS sign-in. A URL, not a secret. Empty = the
     # Accounts card explains uploads are unavailable.
     OTP_SYNC_SERVICE_URL: "https://sync.opentrailpaper.com"
+    # Pre-built map tiles (docs/prebuilt-tiles.md): downloads fetch ready-made
+    # .ebm/.poi from here first and build on the phone from Overpass only for
+    # hexes it does not have. Trailing slash; empty = always build on the phone.
+    OTP_TILE_BASE_URL: "https://tiles.opentrailpaper.com/v1/"
     # Firebase App Check identifiers for the iOS app (Firebase project
     # `opentrailpaper`). These are identifiers, not secrets: the API key is
     # restricted in Google Cloud to the App Check and Installations APIs and to
@@ -31,15 +35,26 @@ packages:
   firebase-ios-sdk:
     url: https://github.com/firebase/firebase-ios-sdk
     from: 11.6.0
+  # Runtime for Link.pb.swift (the phone link, docs/ble-link.md). Pinned to the
+  # protoc-gen-swift version that generated it (tools/gen_proto.sh).
+  swift-protobuf:
+    url: https://github.com/apple/swift-protobuf
+    exactVersion: 1.39.0
 targets:
   OpenTrailPaper:
     type: application
     platform: iOS
     sources:
       - Sources
+      # TransferActivityAttributes, shared with the Live Activity extension.
+      - Shared
     dependencies:
       - package: firebase-ios-sdk
         product: FirebaseAppCheck
+      - package: swift-protobuf
+        product: SwiftProtobuf
+      # Draws the transfer Live Activity (Lock Screen + Dynamic Island).
+      - target: TransferWidget
     entitlements:
       path: Sources/OpenTrailPaper.entitlements
       properties:
@@ -63,3 +78,62 @@ targets:
           - $(SRCROOT)/Sources/H3/include
         # H3 is third-party C; don't fail the build on its warnings.
         GCC_WARN_INHIBIT_ALL_WARNINGS: YES
+  # Widget extension whose only job is the transfer Live Activity. It shares
+  # nothing with the app but the ActivityAttributes type in Shared/ (ActivityKit
+  # carries the state across), so no App Group is needed.
+  # Unit tests: pure logic hosted in the app, starting with the channel-share
+  # URL codec (MeshChannelURLTests), pinned against Meshtastic's own bytes.
+  OpenTrailPaperTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+    dependencies:
+      - target: OpenTrailPaper
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.raemond.opentrailpaper.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/OpenTrailPaper.app/OpenTrailPaper
+        BUNDLE_LOADER: $(TEST_HOST)
+        TARGETED_DEVICE_FAMILY: "1"
+  # UI tests: scroll smoothness of the tab screens (ScrollSmoothnessTests).
+  OpenTrailPaperUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - UITests
+    dependencies:
+      - target: OpenTrailPaper
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.raemond.opentrailpaper.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: OpenTrailPaper
+        TARGETED_DEVICE_FAMILY: "1"
+  TransferWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - TransferWidget
+      - Shared
+    settings:
+      base:
+        INFOPLIST_FILE: TransferWidget/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.raemond.opentrailpaper.TransferWidget
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
+schemes:
+  OpenTrailPaper:
+    build:
+      targets:
+        OpenTrailPaper: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - OpenTrailPaperTests
+        - OpenTrailPaperUITests
+    archive:
+      config: Release

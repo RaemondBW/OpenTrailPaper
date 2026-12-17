@@ -29,14 +29,25 @@ struct DashboardEditorView: View {
     @State private var draggedPage: UUID?
     @State private var dirty = false
 
+    private var connected: Bool { ble.state == .connected }
+    /// Something to save: the layout differs from what is saved/on the device,
+    /// or — connected — a saved layout is still waiting (retry a failed send).
+    private var canSave: Bool {
+        guard !config.pages.isEmpty else { return false }
+        return config != ble.dashTarget || (connected && ble.pendingDashConfig != nil)
+    }
+
     var body: some View {
         NavigationStack {
             Group {
-                if ble.dashConfig == nil {
+                // Only a layout this device has never reported is off limits:
+                // the cached copy from the last connection is editable offline,
+                // but an invented default would overwrite the rider's real one.
+                if ble.dashTarget == nil {
                     ContentUnavailableView(
                         "Connect to edit",
                         systemImage: "rectangle.3.group",
-                        description: Text("The layout is read from the device, so it can't be edited until the head unit is connected."))
+                        description: Text("The layout is read from the device, so connect to your OpenTrailPaper once. After that it can be edited any time and syncs on the next connect."))
                 } else {
                     editor
                 }
@@ -48,8 +59,9 @@ struct DashboardEditorView: View {
                     Button("Done") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Send") {
-                        ble.sendDashConfig(config)
+                    // Disconnected, Save keeps the layout for the next connect.
+                    Button(connected ? "Send" : "Save") {
+                        ble.saveDashConfig(config)
                         dirty = false
                     }
                     // Enabled whenever this layout is not what the device is
@@ -63,16 +75,17 @@ struct DashboardEditorView: View {
                     // until the device reports the layout back, and it goes
                     // quiet by itself once it matches — including when the
                     // rider edits their way back to what is already on there.
-                    .disabled(config.pages.isEmpty || config == ble.dashConfig)
+                    .disabled(!canSave)
                 }
             }
-            .onAppear { if let c = ble.dashConfig { config = c; pageIx = 0 } }
-            // The device is the source of truth: if it corrects or rejects what
-            // we sent, adopt what it actually holds rather than keeping a local
-            // fiction on screen. Skipped while the rider has unsent edits, so a
-            // stray notify can't wipe work in progress.
-            .onChange(of: ble.dashConfig) {
-                if !dirty, let c = ble.dashConfig {
+            .onAppear { if let c = ble.dashTarget { config = c; pageIx = 0 } }
+            // The device is the source of truth once it has the layout: if it
+            // corrects or rejects what we sent, adopt what it actually holds
+            // rather than keeping a local fiction on screen. Skipped while the
+            // rider has unsaved edits, so a stray notify can't wipe work in
+            // progress. A saved offline layout is the target until it syncs.
+            .onChange(of: ble.dashTarget) {
+                if !dirty, let c = ble.dashTarget {
                     config = c
                     if pageIx >= config.pages.count { pageIx = 0 }
                 }
@@ -86,9 +99,10 @@ struct DashboardEditorView: View {
                         layout: Binding(
                             get: { config.pages.indices.contains(pageIx) ? config.pages[pageIx].layout : DashLayout(items: []) },
                             set: { l in mutateAt(pageIx) { $0 = l } }),
-                        canSend: !config.pages.isEmpty && config != ble.dashConfig,
+                        canSend: canSave,
+                        offline: !connected,
                         onSend: {
-                            ble.sendDashConfig(config)
+                            ble.saveDashConfig(config)
                             dirty = false
                         })
                 }
@@ -103,6 +117,15 @@ struct DashboardEditorView: View {
         // drop delegates never saw the session. Out here the cards own their
         // own drags.
         VStack(spacing: 0) {
+            // Always one line, its text changing in place: a hint that came
+            // and went with each Send pushed the whole editor down and back.
+            PendingSyncHint(text: ble.pendingDashConfig != nil
+                            ? (connected ? "Syncing layout…" : "Will sync when connected")
+                            : connected ? "Layout matches the device"
+                            : "Not connected · edits are saved and sync on the next connect")
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
             carousel
             if config.pages.count > 1 {
                 Text("Tap a page to edit it · hold one, then drag it into place")
@@ -113,7 +136,7 @@ struct DashboardEditorView: View {
             }
             pageSections
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(Palette.paper)
     }
 
     private var pageSections: some View {
@@ -139,17 +162,45 @@ struct DashboardEditorView: View {
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("Music controls", systemImage: "music.note")
-                        Text("Shows what's playing on the phone — any app — with play/skip and volume, via the phone's own media service (pair when asked). Album art appears for Apple Music.")
+                        Text("Shows what's playing on the phone — any app — with play/skip and volume, via the phone's own media service (pair when asked).")
                             .font(TypeScale.body).foregroundStyle(Palette.muted)
                     }
                     .padding(.vertical, 4)
                 }
+                AlbumArtSection(art: ble.albumArt)
             } else if config.pages.indices.contains(pageIx), config.pages[pageIx].isWorkout {
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("Workout", systemImage: "figure.outdoor.cycle")
                         Text("Runs a structured workout: block countdown, live power against the target, and the whole session as a profile. Load workouts from the Workouts screen or drop .erg/.mrc files in /workouts on the SD card.")
                             .font(TypeScale.body).foregroundStyle(Palette.muted)
+                    }
+                    .padding(.vertical, 4)
+                }
+            } else if config.pages.indices.contains(pageIx), config.pages[pageIx].isStopwatch {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Stopwatch", systemImage: "stopwatch")
+                        Text("Your own clock, separate from the ride timer: big digits with START/PAUSE, RESET and LAP buttons on the panel. LAP works while it runs, RESET once it's paused. Each lap, and the one in progress, shows its time and average speed, plus average cadence and power when those sensors are connected. It keeps running while you're on other pages. Needs device firmware v1.23 or newer.")
+                            .font(TypeScale.body).foregroundStyle(Palette.muted)
+                    }
+                    .padding(.vertical, 4)
+                }
+            } else if config.pages.indices.contains(pageIx), config.pages[pageIx].isSegment {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Segment", systemImage: "flag.checkered")
+                        Text("Live Strava segments. Sync your starred segments in Settings > Accounts > Strava. Away from them the page shows the nearest start within 5 km; ride through a start and it times the effort against your PR, then shows your result. Efforts are timed on any page. Needs device firmware v1.23 or newer.")
+                            .font(TypeScale.body).foregroundStyle(Palette.muted)
+                        Toggle(isOn: Binding(
+                            get: { config.pages.indices.contains(pageIx) ? config.pages[pageIx].autoShow : true },
+                            set: { v in
+                                guard config.pages.indices.contains(pageIx) else { return }
+                                config.pages[pageIx].autoShow = v
+                                dirty = true
+                            })) {
+                            Text("Switch to this page when a segment starts").font(TypeScale.body)
+                        }
                     }
                     .padding(.vertical, 4)
                 }
@@ -184,7 +235,7 @@ struct DashboardEditorView: View {
                     ForEach(Array(config.pages.enumerated()), id: \.element.id) { i, page in
                         carouselCard(i).id(page.id.uuidString)
                     }
-                    if config.contentPages < DashConfig.maxPages {
+                    if config.contentPages < DashConfig.devicePages {
                         addCard(proxy).id("add")
                     }
                 }
@@ -211,19 +262,21 @@ struct DashboardEditorView: View {
             case .music: MusicPreview()
             case .map: MapPagePreview(fields: config.mapFields)
             case .workout: WorkoutPagePreview()
+            case .stopwatch: StopwatchPagePreview()
+            case .segment: SegmentPagePreview()
             case .fields: DashPreview(layout: config.pages[i].layout)
             }
         }
         .frame(width: 124, height: 206)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .clipShape(Rectangle())
     }
 
     private func carouselCard(_ i: Int) -> some View {
         ZStack(alignment: .topTrailing) {
             cardFace(i)
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(pageIx == i ? Color.accentColor : Palette.hairline,
+                Rectangle()
+                    .stroke(pageIx == i ? Palette.ink : Palette.hairline,
                             lineWidth: pageIx == i ? 2.5 : 1))
             // The map can't be removed; the last remaining data/music page
             // can't either.
@@ -238,7 +291,7 @@ struct DashboardEditorView: View {
                     Image(systemName: "minus.circle.fill")
                         .font(.system(size: 22))
                         .symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, .red)
+                        .foregroundStyle(.white, .black)
                         .background(Circle().fill(.white).padding(2))
                 }
                 .buttonStyle(.plain)
@@ -262,7 +315,7 @@ struct DashboardEditorView: View {
         // the custom-preview variant runs a different internal interaction
         // that broke the drop delegates — the card lifted beautifully and
         // could no longer be dropped anywhere.
-        .contentShape(.dragPreview, RoundedRectangle(cornerRadius: 8))
+        .contentShape(.dragPreview, Rectangle())
         .onDrag {
             draggedPage = config.pages[i].id
             return NSItemProvider(object: config.pages[i].id.uuidString as NSString)
@@ -298,6 +351,20 @@ struct DashboardEditorView: View {
                     Label("Workout", systemImage: "figure.outdoor.cycle")
                 }
             }
+            if !config.hasStopwatchPage {
+                Button {
+                    addPage(.stopwatch, proxy)
+                } label: {
+                    Label("Stopwatch", systemImage: "stopwatch")
+                }
+            }
+            if !config.hasSegmentPage {
+                Button {
+                    addPage(.segment, proxy)
+                } label: {
+                    Label("Segment", systemImage: "flag.checkered")
+                }
+            }
         } label: {
             VStack(spacing: 10) {
                 Image(systemName: "plus.circle")
@@ -307,7 +374,7 @@ struct DashboardEditorView: View {
             .foregroundStyle(Palette.muted)
             .frame(width: 124, height: 206)
             .background(
-                RoundedRectangle(cornerRadius: 8)
+                Rectangle()
                     .strokeBorder(Palette.hairline,
                                   style: StrokeStyle(lineWidth: 1.5, dash: [6, 5])))
         }
@@ -410,6 +477,18 @@ struct DashPreview: View {
     /// in two passes.
     var live: RideSim? = nil
 
+    /// The Ride tab's live panel: each field's text as the device would print
+    /// it right now ("--" for what the link doesn't carry), and the watts the
+    /// power zone bar fills by (nil = no reading, an empty bar) against `ftp`.
+    var liveText: ((String) -> String)? = nil
+    var liveWatts: ((String) -> Double?)? = nil
+    var ftp: Double = 250
+    /// The Ride tab's live panel: which fields have a source right now (nil =
+    /// all of them, as in the editor), and whether the ones without are left
+    /// off the page (the device's "Show offline" off) rather than greyed.
+    var available: ((String) -> Bool)? = nil
+    var hidesUnavailable = false
+
     // Device geometry (ui_render.h). Everything is computed in these units.
     // Not private: the page editor lays its drop targets over the same grid.
     let panelW: CGFloat = 540, panelH: CGFloat = 960
@@ -477,7 +556,23 @@ struct DashPreview: View {
 
     // MARK: layout — ui_render.cpp's packer, verbatim in device pixels
 
+    /// The layout the device packs: with "Show offline" off, a field whose
+    /// sensor is gone is dropped first, and its row partner widens to fill —
+    /// ui_render.cpp's filter. The vertical tile always stays.
+    private var shown: DashLayout {
+        guard hidesUnavailable, let available else { return layout }
+        return DashLayout(items: layout.items.filter { $0.vertical || available($0.field) })
+    }
+
+    /// Greyed out as the device greys a cell: its sensor is gone, or it has
+    /// no value to show.
+    private func isStale(_ field: String) -> Bool {
+        guard let available, field != "radar" else { return false }
+        return !available(field) || (liveText?(field) ?? "").hasPrefix("--")
+    }
+
     private func place() -> Placement {
+        let layout = shown
         let rows = layout.rows
         guard !rows.isEmpty else { return Placement(cells: [], rows: [], totalWeight: 1, railY: 0, railH: 0) }
         let weights = rows.map { $0.map(\.size.weight).max() ?? 1 }
@@ -583,6 +678,12 @@ struct DashPreview: View {
         ZStack(alignment: .topLeading) {
             Rectangle()
                 .strokeBorder(Color.black, lineWidth: rule * k)
+            if isStale(p.item.field) {
+                // The panel's 25% dot tone, under the caption and value.
+                Rectangle()
+                    .fill(ImagePaint(image: Self.dotTone, scale: k))
+                    .padding(rule * k)
+            }
 
             if p.item.field == "radar" {
                 radarSample(k: k, height: p.h)
@@ -609,6 +710,17 @@ struct DashPreview: View {
             }
         }
     }
+
+    /// ui_render's TONE_25: a 2 px dot on a 4 px pitch, in device pixels.
+    private static let dotTone: Image = {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let img = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4), format: format).image { ctx in
+            UIColor.black.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        }
+        return Image(uiImage: img)
+    }()
 
     private func radarSample(k: CGFloat, height: CGFloat) -> some View {
         let riderBottom: CGFloat = height < 600 ? 120 : 130
@@ -649,7 +761,7 @@ struct DashPreview: View {
     /// alone pushes it off-axis by half the unit's width.
     private func value(_ p: Placed, k: CGFloat) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5 * k) {
-            Text(live?.text(for: p.item.field) ?? sample(p.item.field))
+            Text(liveText?(p.item.field) ?? live?.text(for: p.item.field) ?? sample(p.item.field))
                 .font(.custom("BarlowCondensed-Bold", size: p.value.cap / capRatio * k))
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
@@ -679,8 +791,14 @@ struct DashPreview: View {
     /// sample of 247 W sits at 99% of FTP, which is zone 4, so a static preview
     /// looks exactly as it always did.
     private func zone(_ field: String) -> Int {
-        let watts = live.map { field == "power" ? $0.power : $0.power3s } ?? 247
-        let pct = watts / 250 * 100
+        let watts: Double
+        if let liveWatts {
+            guard let w = liveWatts(field) else { return 0 }
+            watts = w
+        } else {
+            watts = live.map { field == "power" ? $0.power : $0.power3s } ?? 247
+        }
+        let pct = watts / max(ftp, 1) * 100
         switch pct {
         case ..<55:   return 1
         case ..<75:   return 2
@@ -746,284 +864,8 @@ struct DashPreview: View {
 }
 
 
-// Thumbnails of the device's MUSIC and MAP screens, same idiom as
-// DashPreview: device geometry (540x960) scaled by width, drawn with the same
-// content the panel shows so the carousel cards are honest previews.
-
-// Sample text shared by the two mock screens.
-private func previewPanelLabel(_ id: String) -> String {
-    id == "power3s" ? "POWER · 3S" : (DashField.named(id)?.label ?? id).uppercased()
-}
-
-private func previewSample(_ id: String) -> String {
-    switch id {
-    case "speed": return "32.4"
-    case "power3s", "power": return "247"
-    case "hr": return "156"
-    case "cadence": return "88"
-    case "distance": return "54.8"
-    case "ridetime", "movingtime": return "1:47"
-    case "climb": return "918"
-    case "grade": return "4.2"
-    case "altitude": return "112"
-    case "battery": return "76"
-    case "sats": return "11"
-    case "clock": return "14:25"
-    case "routeleft": return "12.4"
-    default: return "--"
-    }
-}
-
-/// Miniature of the device's workout page: countdown hero, reversed power
-/// band, session profile, block strips. Static — it's a card, not a sim.
-struct WorkoutPagePreview: View {
-    var body: some View {
-        GeometryReader { geo in
-            let k = geo.size.width / 540
-            ZStack(alignment: .topLeading) {
-                Text("14:25").font(.system(size: 30 * k, weight: .bold))
-                    .offset(x: 14 * k, y: 14 * k)
-                Text("76%").font(.system(size: 30 * k, weight: .bold))
-                    .offset(x: 440 * k, y: 14 * k)
-                Rectangle().fill(.black)
-                    .frame(width: 540 * k, height: 3 * k)
-                    .offset(y: 61 * k)
-
-                Text("BLOCK 3 OF 9").font(.system(size: 24 * k, weight: .bold))
-                    .offset(x: 24 * k, y: 90 * k)
-                Text("5:12").font(.system(size: 150 * k, weight: .black))
-                    .offset(x: 24 * k, y: 150 * k)
-                Text("LEFT").font(.system(size: 24 * k, weight: .bold))
-                    .offset(x: 440 * k, y: 290 * k)
-                Rectangle().stroke(.black, lineWidth: max(1, 2 * k))
-                    .frame(width: 492 * k, height: 20 * k)
-                    .offset(x: 24 * k, y: 352 * k)
-                Rectangle().fill(.black)
-                    .frame(width: 190 * k, height: 20 * k)
-                    .offset(x: 24 * k, y: 352 * k)
-
-                Rectangle().fill(.black)
-                    .frame(width: 540 * k, height: 132 * k)
-                    .offset(y: 392 * k)
-                Text("246").font(.system(size: 66 * k, weight: .black))
-                    .foregroundStyle(.white)
-                    .offset(x: 24 * k, y: 412 * k)
-                Text("IN RANGE").font(.system(size: 20 * k, weight: .bold))
-                    .foregroundStyle(.white)
-                    .offset(x: 380 * k, y: 400 * k)
-
-                // Session profile bars
-                ForEach(0..<9, id: \.self) { i in
-                    let hts: [CGFloat] = [50, 70, 110, 40, 110, 40, 124, 40, 34]
-                    let wds: [CGFloat] = [80, 40, 64, 24, 64, 24, 33, 24, 48]
-                    let xs: [CGFloat]  = [24, 106, 148, 214, 240, 306, 332, 367, 393]
-                    Rectangle()
-                        .fill(i == 4 ? Color.black : Color.black.opacity(i < 4 ? 0.45 : 0.18))
-                        .frame(width: wds[i] * k, height: hts[i] * k)
-                        .offset(x: xs[i] * k, y: (706 - hts[i]) * k)
-                }
-                Rectangle().fill(.black)
-                    .frame(width: 492 * k, height: 3 * k)
-                    .offset(x: 24 * k, y: 703 * k)
-
-                ForEach(0..<2, id: \.self) { i in
-                    Rectangle().stroke(.black, lineWidth: max(1, 2 * k))
-                        .frame(width: 240 * k, height: 104 * k)
-                        .offset(x: (24 + CGFloat(i) * 252) * k, y: 754 * k)
-                }
-                ForEach(0..<2, id: \.self) { i in
-                    ZStack {
-                        Rectangle().stroke(.black, lineWidth: max(1, 3 * k))
-                        Text(i == 0 ? "PAUSE" : "ALL BLOCKS")
-                            .font(.system(size: 20 * k, weight: .bold))
-                    }
-                    .frame(width: 240 * k, height: 80 * k)
-                    .offset(x: (24 + CGFloat(i) * 252) * k, y: 868 * k)
-                }
-            }
-            .foregroundStyle(.black)
-        }
-        .background(Color(hex: 0xF7F5EF))
-    }
-}
-
-struct MusicPreview: View {
-    var body: some View {
-        GeometryReader { geo in
-            let k = geo.size.width / 540
-            ZStack(alignment: .topLeading) {
-                // Status band: clock, title, battery — as the device draws it.
-                Text("14:25").font(.system(size: 30 * k, weight: .bold))
-                    .offset(x: 14 * k, y: 14 * k)
-                Text("MUSIC").font(.system(size: 26 * k, weight: .heavy))
-                    .kerning(6 * k)
-                    .frame(width: 540 * k)
-                    .offset(y: 16 * k)
-                Text("76%").font(.system(size: 30 * k, weight: .bold))
-                    .offset(x: 440 * k, y: 14 * k)
-                Rectangle().fill(.black)
-                    .frame(width: 540 * k, height: 3 * k)
-                    .offset(y: 61 * k)
-
-                // Album art frame + vinyl placeholder
-                Rectangle().stroke(.black, lineWidth: max(1, 2 * k))
-                    .frame(width: 324 * k, height: 324 * k)
-                    .offset(x: 108 * k, y: 96 * k)
-                Circle().stroke(.black, lineWidth: max(1, 2 * k))
-                    .frame(width: 208 * k, height: 208 * k)
-                    .offset(x: (270 - 104) * k, y: (258 - 104) * k)
-                Circle().fill(.black)
-                    .frame(width: 68 * k, height: 68 * k)
-                    .offset(x: (270 - 34) * k, y: (258 - 34) * k)
-                Circle().fill(Color(hex: 0xF7F5EF))
-                    .frame(width: 24 * k, height: 24 * k)
-                    .offset(x: (270 - 12) * k, y: (258 - 12) * k)
-
-                // Volume stepper, zoom-button style
-                Text("VOL").font(.system(size: 20 * k, weight: .bold))
-                    .kerning(4 * k)
-                    .frame(width: 76 * k)
-                    .offset(x: 462 * k, y: 106 * k)
-                ForEach(0..<2, id: \.self) { v in
-                    ZStack {
-                        Rectangle().stroke(.black, lineWidth: max(1, 3 * k))
-                        Image(systemName: v == 0 ? "plus" : "minus")
-                            .font(.system(size: 34 * k, weight: .bold))
-                    }
-                    .frame(width: 76 * k, height: 76 * k)
-                    .offset(x: 462 * k, y: (140 + CGFloat(v) * 92) * k)
-                }
-
-                // Title / artist / album
-                Text("TURN YOUR LIGHTS DOWN LOW")
-                    .font(.system(size: 34 * k, weight: .heavy))
-                    .lineLimit(1).minimumScaleFactor(0.6)
-                    .frame(width: 492 * k)
-                    .offset(x: 24 * k, y: 470 * k)
-                Text("Bob Marley & The Wailers")
-                    .font(.system(size: 24 * k, weight: .semibold))
-                    .lineLimit(1)
-                    .frame(width: 492 * k)
-                    .offset(x: 24 * k, y: 530 * k)
-                Text("Exodus")
-                    .font(.system(size: 20 * k))
-                    .foregroundStyle(.black.opacity(0.6))
-                    .frame(width: 492 * k)
-                    .offset(x: 24 * k, y: 570 * k)
-
-                // Progress + times
-                Rectangle().stroke(.black, lineWidth: max(1, 2 * k))
-                    .frame(width: 492 * k, height: 14 * k)
-                    .offset(x: 24 * k, y: 640 * k)
-                Rectangle().fill(.black)
-                    .frame(width: 228 * k, height: 10 * k)
-                    .offset(x: 26 * k, y: 642 * k)
-                Text("2:34").font(.system(size: 20 * k))
-                    .offset(x: 24 * k, y: 668 * k)
-                Text("5:31").font(.system(size: 20 * k))
-                    .offset(x: 470 * k, y: 668 * k)
-
-                // Transport
-                ForEach(0..<3, id: \.self) { b in
-                    ZStack {
-                        Rectangle().stroke(.black, lineWidth: max(1, 2 * k))
-                        Image(systemName: ["backward.end.fill", "pause.fill",
-                                           "forward.end.fill"][b])
-                            .font(.system(size: 40 * k))
-                    }
-                    .frame(width: [140.0, 188.0, 140.0][b] * k, height: 120 * k)
-                    .offset(x: [24.0, 176.0, 376.0][b] * k, y: 780 * k)
-                }
-            }
-            .frame(width: geo.size.width, height: 960 * k, alignment: .topLeading)
-        }
-        .aspectRatio(540 / 960, contentMode: .fit)
-        .background(Color(hex: 0xF7F5EF))
-        .foregroundStyle(.black)
-    }
-}
-
-struct MapPagePreview: View {
-    var fields: [String] = ["speed", "distance", "ridetime"]
-
-    var body: some View {
-        GeometryReader { geo in
-            let k = geo.size.width / 540
-            ZStack(alignment: .topLeading) {
-                Rectangle().fill(.black)
-                    .frame(width: 540 * k, height: 3 * k)
-                    .offset(y: 61 * k)
-                // Street grid, slightly rotated, clipped to the map band
-                Group {
-                    ForEach(0..<4, id: \.self) { i in
-                        Rectangle().fill(.black.opacity(i == 1 ? 0.9 : 0.35))
-                            .frame(width: 700 * k, height: (i == 1 ? 7 : 3) * k)
-                            .rotationEffect(.degrees(18))
-                            .offset(x: -80 * k, y: (150 + CGFloat(i) * 150) * k)
-                    }
-                    ForEach(0..<3, id: \.self) { i in
-                        Rectangle().fill(.black.opacity(0.35))
-                            .frame(width: 3 * k, height: 700 * k)
-                            .rotationEffect(.degrees(18))
-                            .offset(x: (120 + CGFloat(i) * 160) * k, y: 80 * k)
-                    }
-                    // Position dot
-                    Circle().fill(.black)
-                        .frame(width: 26 * k, height: 26 * k)
-                        .offset(x: 257 * k, y: 420 * k)
-                    Circle().stroke(.black, lineWidth: max(1, 2 * k))
-                        .frame(width: 44 * k, height: 44 * k)
-                        .offset(x: 248 * k, y: 411 * k)
-                    // Zoom stack
-                    ForEach(0..<2, id: \.self) { v in
-                        ZStack {
-                            Rectangle().fill(Color(hex: 0xF7F5EF))
-                            Rectangle().stroke(.black, lineWidth: max(1, 3 * k))
-                            Image(systemName: v == 0 ? "plus" : "minus")
-                                .font(.system(size: 34 * k, weight: .bold))
-                        }
-                        .frame(width: 76 * k, height: 76 * k)
-                        .offset(x: 462 * k, y: (560 + CGFloat(v) * 80) * k)
-                    }
-                }
-                .mask(Rectangle()
-                    .frame(width: 540 * k, height: (810 - 64) * k)
-                    .offset(y: 64 * k))
-
-                // Data strip: the CONFIGURED fields, drawn like dash cells.
-                Rectangle().fill(.black)
-                    .frame(width: 540 * k, height: 3 * k)
-                    .offset(y: 810 * k)
-                ForEach(0..<3, id: \.self) { c in
-                    let id = c < fields.count ? fields[c] : "speed"
-                    ZStack(alignment: .topLeading) {
-                        // Boxed like the data pages' cells — same primitive,
-                        // same margins and gutters as the device draws.
-                        Rectangle().stroke(.black, lineWidth: max(1, 2 * k))
-                        Text(previewPanelLabel(id))
-                            .font(.system(size: 15 * k, weight: .bold))
-                            .kerning(2 * k)
-                            .lineLimit(1).minimumScaleFactor(0.5)
-                            .frame(width: 130 * k, alignment: .leading)
-                            .offset(x: 14 * k, y: 12 * k)
-                        Text(previewSample(id))
-                            .font(.system(size: 48 * k, weight: .heavy))
-                            .lineLimit(1).minimumScaleFactor(0.5)
-                            .frame(width: 156 * k, height: 123 * k)
-                    }
-                    .frame(width: 156 * k, height: 123 * k, alignment: .topLeading)
-                    .offset(x: (24 + CGFloat(c) * 168) * k, y: 825 * k)
-                }
-            }
-            .frame(width: geo.size.width, height: 960 * k, alignment: .topLeading)
-            .clipped()
-        }
-        .aspectRatio(540 / 960, contentMode: .fit)
-        .background(Color(hex: 0xF7F5EF))
-        .foregroundStyle(.black)
-    }
-}
-
+// Thumbnails of the device's MUSIC, MAP, WORKOUT, STOPWATCH and SEGMENT screens live
+// in DevicePages.swift, shared with the Ride tab's live copies of them.
 
 // Live reorder for the page carousel: as the lifted card crosses a neighbour,
 // the array moves under it (stable UUIDs keep the views coherent), and the
@@ -1057,5 +899,38 @@ private struct PageDropDelegate: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         dragged = nil
         return true
+    }
+}
+
+
+/// Where the MUSIC page's covers come from: the Music app (needs library
+/// access) and, opt-in, Apple's online catalogue for every other player.
+private struct AlbumArtSection: View {
+    @ObservedObject var art: AlbumArtFeeder
+
+    var body: some View {
+        Section {
+            switch art.libraryAccess {
+            case .granted:
+                Label("Covers from the Music app are on", systemImage: "checkmark.circle")
+                    .font(TypeScale.body).foregroundStyle(Palette.muted)
+            case .notDetermined:
+                Button("Allow covers from the Music app") { art.requestLibraryAccess() }
+            case .denied:
+                Button("Music app covers: allow in Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+            case .unavailable:
+                Text("Music app covers are blocked on this phone.")
+                    .font(TypeScale.body).foregroundStyle(Palette.muted)
+            }
+            Toggle("Look up album art online", isOn: $art.onlineLookup)
+        } header: {
+            Text("Album art")
+        } footer: {
+            Text("For Spotify and other players, finds the cover in Apple's iTunes catalogue — this sends the playing song's title, artist and album to Apple.")
+        }
     }
 }

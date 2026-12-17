@@ -43,13 +43,16 @@ format.
 
 ## Install without building
 
-Each `android-v<version>` tag makes CI build a signed release APK and publish it
-as a prerelease on the [Releases page](https://github.com/RaemondBW/OpenTrailPaper/releases);
-the project site serves the newest one at a fixed URL:
-<https://raemondbw.github.io/OpenTrailPaper/app/OpenTrailPaper.apk>. Open it on
-the phone and allow the install when Android asks. It is signed with a
-dedicated sideload key (see [RELEASING.md](RELEASING.md)), so it updates over an
-earlier sideloaded copy but not over one installed from Play.
+The app is on [Google Play](https://play.google.com/store/apps/details?id=com.raemond.opentrailpaper); that is the
+build riders should install.
+
+For development, each `android-v<version>` tag also makes CI build a signed
+release APK and publish it as a prerelease on the
+[Releases page](https://github.com/RaemondBW/OpenTrailPaper/releases); the
+project site serves the newest one at
+<https://raemondbw.github.io/OpenTrailPaper/app/OpenTrailPaper.apk>. It is
+signed with a dedicated sideload key (see [RELEASING.md](RELEASING.md)), so it
+updates over an earlier sideloaded copy but not over one installed from Play.
 
 ## Build & run
 
@@ -103,6 +106,21 @@ platforms do.
   lifecycle, so it runs only while that sheet is open, and the permission is
   optional: the invite link can be pasted instead.
 
+## Long transfers in the background
+
+Ride and log downloads, firmware updates, map tiles, route sends and uploads to
+Strava / Intervals.icu / RideWithGPS all report into `transfer/TransferCenter.kt`
+(the twin of the iOS file of the same name). The first one starts
+`transfer/TransferService.kt`, a foreground service typed `connectedDevice` for
+the head-unit link and `dataSync` for HTTP, so a transfer keeps going with the
+screen off or the app in the background. Its notification shows progress, size
+and time left; on Android 16 it is a `ProgressStyle` notification that asks to
+be promoted to a Live Update. Notification permission is asked for the first
+time a transfer starts.
+
+`adb shell am start -n com.raemond.opentrailpaper/.ui.MainActivity --ez demo-transfer true`
+runs a fake 40-second download to see the notification on an emulator.
+
 ## BLE protocol (matches `src/ble_server.cpp`)
 
 Service `B1C50000-9E0F-4B7A-9C6D-1F2E3A4B5C6D`:
@@ -111,7 +129,7 @@ Service `B1C50000-9E0F-4B7A-9C6D-1F2E3A4B5C6D`:
 |----------------|-------------|--------|---------|
 | Settings | `…0001` | read/write/notify | `i16 ftpW, i16 tzMin, u8 miles, u8 backlight, u8 clock24, u8 usbDrive` (LE) |
 | Status   | `…0002` | notify | `u8 flags, u8 batt, u8 sats, u8 hr, u16 power, u16 speed×10, u16 remainKm×10` |
-| Route    | `…0003` | write/notify | framed: `0x01`+name, `0x02`+gpx chunks, `0x03` end track, `0x04`+turn, `0x05` end nav, `0x08`+GPS aiding |
+| Route    | `…0003` | write/notify | framed: `0x01`+name, `0x02`+gpx chunks, `0x03` end track, `0x04`+turn, `0x05` end nav, `0x08`+GPS aiding, `0x09`/`0x0A`/`0x0B` starred-segment blob (`src/segment_match.h`), `0x0C` segment count → `0x25` |
 | Rides    | `…0004` | write/notify | list / download / delete, plus the per-day log files |
 | OTA      | `…0005` | write/notify | `0x01`+size+md5, `0x02`+chunks, `0x03` commit |
 | Sensors  | `…0006` | write/notify | scan / stop / pair / forget / snapshot |

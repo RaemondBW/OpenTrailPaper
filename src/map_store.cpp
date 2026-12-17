@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 #include <SD.h>
+#include <dirent.h>
+#include <ff.h>
 #include <esp_heap_caps.h>
 #include <cmath>
 #include <cstring>
@@ -9,6 +11,7 @@
 #include "map_select.h"
 #include "map_tiles.h"
 #include "sd_bus.h"
+#include "tile_versions.h"
 #include "usb_storage.h"
 #include "diag.h"
 
@@ -20,6 +23,11 @@ namespace {
 
 constexpr char MAP_DIR[] = "/maps";
 constexpr char TILE_DIR[] = "/maps/tiles";
+// The tile version log (tile_versions.h), and the compacted copy that replaces
+// it. In /maps, not the tile tree: few entries to search, and the tile walk
+// never sees it.
+constexpr char VER_PATH[] = "/maps/tiles.ver";
+constexpr char VER_TMP[] = "/maps/tiles.ver.tmp";
 
 // The tile index and the tile cache are shared by TWO tasks, and used to be
 // shared with no lock at all:
@@ -109,18 +117,20 @@ void tileDirFor(const char* id, char* out, size_t len) {
 // On-disk path for a cell: /maps/tiles/<first 6 of id>/<rest>.ebm. Mirrors
 // saveTile(), the website generator and the phone app — all four have to agree
 // on this or the device looks for files nobody wrote.
-void tilePathForId(const char* bareId, char* out, size_t len) {
+// `ext` is ".ebm" for the map tile or ".poi" for its cycling-POI companion
+// file, which lives next to it under the same name (docs/mapgen.js buildPoi).
+void tilePathForId(const char* bareId, char* out, size_t len, const char* ext = ".ebm") {
     char dir[80];
     tileDirFor(bareId, dir, sizeof(dir));
     const char* leaf = (strlen(dir) > strlen(TILE_DIR)) ? bareId + TILE_PREFIX_LEN
                                                         : bareId;
-    snprintf(out, len, "%s/%s.ebm", dir, leaf);
+    snprintf(out, len, "%s/%s%s", dir, leaf, ext);
 }
 
-void tilePathForCell(uint64_t cell, char* out, size_t len) {
+void tilePathForCell(uint64_t cell, char* out, size_t len, const char* ext = ".ebm") {
     char id[24];
     h3_cell_id(cell, id, sizeof(id));
-    tilePathForId(id, out, len);
+    tilePathForId(id, out, len, ext);
 }
 
 // Does a tile exist for this cell? Answered from a small direct-mapped cache,
@@ -131,12 +141,18 @@ constexpr int PRESENCE_N = 256;
 struct CellPresence { uint64_t cell; bool present; };
 CellPresence g_presence[PRESENCE_N] = {};
 
+// Every change to what is on the card comes through one of these two, which makes this
+// the one place that can say anything drawn from the old tiles is out of date.
+volatile uint32_t g_generation = 0;
+
 void forgetPresence(uint64_t cell) {
     CellPresence& e = g_presence[(size_t)(cell % PRESENCE_N)];
     if (e.cell == cell) e = {};
+    g_generation = g_generation + 1;
 }
 void forgetAllPresence() {
     for (int i = 0; i < PRESENCE_N; ++i) g_presence[i] = {};
+    g_generation = g_generation + 1;
 }
 
 bool tileExists(uint64_t cell) {
@@ -145,7 +161,7 @@ bool tileExists(uint64_t cell) {
     char path[96];
     tilePathForCell(cell, path, sizeof(path));
     sdLock();
-    bool got = SD.exists(path);
+    bool got = sdExists(path);
     sdUnlock();
     e.cell = cell;
     e.present = got;
@@ -193,7 +209,12 @@ constexpr int CACHE_N = MAP_TILE_BUDGET;
 size_t cacheBudget() {
     static size_t budget = 0;
     if (budget) return budget;
-    constexpr size_t kReserve = 2560u * 1024;   // OTA staging + headroom
+    // Left free beside the cache. Not room for an OTA: both paths that stage one call
+    // releaseCache() first, and that is what gives it its contiguous block. This was
+    // 2.5 MB when PSRAM had little else in it. Now the panel scan and map layers need
+    // their share, and holding this much back left the cache at its floor, where every
+    // wide view streams from the card.
+    constexpr size_t kReserve = 1100u * 1024;
     constexpr size_t kCeiling = 4096u * 1024;
     constexpr size_t kFloor   = 512u * 1024;
     const size_t freeNow = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
@@ -203,13 +224,31 @@ size_t cacheBudget() {
               (unsigned)(budget / 1024), (unsigned)(freeNow / 1024));
     return budget;
 }
-struct CachedTile { uint64_t cell; uint8_t* buf; size_t len; uint32_t stamp; };
+// A cached tile is the map blob plus, when the card has one, its .poi file.
+// They share one slot so the POIs live and die with the map they belong to: a
+// frame that has the map in RAM has its POIs too, at no extra SD access.
+struct CachedTile {
+    uint64_t cell;
+    uint8_t* buf;
+    size_t len;
+    uint32_t stamp;
+    uint8_t* poi;     // null: no .poi file for this tile (= no POIs)
+    size_t poiLen;
+};
 CachedTile g_cache[CACHE_N] = {};
 size_t g_cacheBytes = 0;
 uint32_t g_clock = 0;
 
 template <typename T>
 T rd(const uint8_t* p) { T v; memcpy(&v, p, sizeof(T)); return v; }
+
+// Free one cache slot (map blob and POI file) and give its bytes back.
+void freeCached(CachedTile& t) {
+    if (t.buf) heap_caps_free(t.buf);
+    if (t.poi) heap_caps_free(t.poi);
+    g_cacheBytes -= t.len + t.poiLen;
+    t = {};
+}
 
 // Read the EBM2 header (36 bytes) and fill s/w/n/e. Returns false if not EBM2.
 bool headerBounds(const uint8_t* h, double& s, double& w, double& n, double& e) {
@@ -267,30 +306,40 @@ bool loadFile(const char* path) {
 // (Re)build the in-memory whole-map index from the /maps headers.
 void scanMaps() {
     g_mapCount = 0;
+    // Names from one readdir() pass, then a 36-byte header read from each .ebm
+    // alone. The File::openNextFile() walk this replaces stat()ed and opened
+    // EVERY entry in /maps, the tiles/ directory and stray files included, to
+    // look at its name. The directory is closed before any file is opened (see
+    // ride_recorder's recovery for why that order matters on this stack).
+    static char names[MAX_MAPS][sizeof(g_maps[0].name)];
+    int nameCount = 0;
     sdLock();
-    if (!SD.exists(MAP_DIR)) SD.mkdir(MAP_DIR);
-    File dir = SD.open(MAP_DIR);
-    if (dir) {
-        for (File e = dir.openNextFile(); e && g_mapCount < MAX_MAPS;
-             e = dir.openNextFile()) {
-            if (!e.isDirectory()) {
-                const char* nm = e.name();
-                const char* base = strrchr(nm, '/');
-                base = base ? base + 1 : nm;
-                if (strstr(base, ".ebm")) {
-                    uint8_t h[36];
-                    double s, w, n, ee;
-                    if (e.read(h, 36) == 36 && headerBounds(h, s, w, n, ee)) {
-                        MapMeta& m = g_maps[g_mapCount++];
-                        strncpy(m.name, base, sizeof(m.name) - 1);
-                        m.name[sizeof(m.name) - 1] = 0;
-                        m.s = s; m.w = w; m.n = n; m.e = ee;
-                    }
-                }
-            }
-            e.close();
+    if (!sdExists(MAP_DIR)) SD.mkdir(MAP_DIR);
+    if (DIR* d = opendir("/sd/maps")) {   // MAP_DIR; SD.begin() mounts at /sd
+        while (nameCount < MAX_MAPS) {
+            struct dirent* e = readdir(d);
+            if (!e) break;
+            if (e->d_type != DT_REG || e->d_name[0] == '.' ||
+                !strstr(e->d_name, ".ebm") ||
+                strlen(e->d_name) >= sizeof(names[0]))
+                continue;
+            strcpy(names[nameCount++], e->d_name);
         }
-        dir.close();
+        closedir(d);
+    }
+    for (int i = 0; i < nameCount && g_mapCount < MAX_MAPS; ++i) {
+        char path[80];
+        snprintf(path, sizeof(path), "%s/%s", MAP_DIR, names[i]);
+        File e = SD.open(path, FILE_READ);
+        if (!e) continue;
+        uint8_t h[36];
+        double s, w, n, ee;
+        if (e.read(h, 36) == 36 && headerBounds(h, s, w, n, ee)) {
+            MapMeta& m = g_maps[g_mapCount++];
+            strcpy(m.name, names[i]);
+            m.s = s; m.w = w; m.n = n; m.e = ee;
+        }
+        e.close();
     }
     sdUnlock();
     diag::log("map: %d whole maps indexed", g_mapCount);
@@ -312,22 +361,26 @@ bool loadCovering(double lat, double lon) {
 // Drop a cached blob for one cell (its file on the card just changed).
 void invalidateCached(uint64_t cell) {
     for (int i = 0; i < CACHE_N; ++i) {
-        if (g_cache[i].buf && g_cache[i].cell == cell) {
-            heap_caps_free(g_cache[i].buf);
-            g_cacheBytes -= g_cache[i].len;
-            g_cache[i] = {};
-        }
+        if (g_cache[i].buf && g_cache[i].cell == cell) freeCached(g_cache[i]);
     }
 }
 
 // The blob for one H3 cell, read from the card into the LRU cache on demand.
 // Null when no tile covers that cell, when the read fails, or when the USB host
 // owns the card and the tile is not already cached.
-const uint8_t* ensureTileLoaded(uint64_t cell, size_t& outLen, bool mayRead = true) {
+// `poiOut`/`poiLenOut`, when given, receive the tile's .poi blob (null/0 when
+// the card has none).
+const uint8_t* ensureTileLoaded(uint64_t cell, size_t& outLen, bool mayRead = true,
+                                const uint8_t** poiOut = nullptr,
+                                size_t* poiLenOut = nullptr) {
+    if (poiOut) *poiOut = nullptr;
+    if (poiLenOut) *poiLenOut = 0;
     for (int i = 0; i < CACHE_N; ++i) {
         if (g_cache[i].buf && g_cache[i].cell == cell) {
             g_cache[i].stamp = ++g_clock;
             outLen = g_cache[i].len;
+            if (poiOut) *poiOut = g_cache[i].poi;
+            if (poiLenOut) *poiLenOut = g_cache[i].poiLen;
             return g_cache[i].buf;
         }
     }
@@ -362,9 +415,7 @@ const uint8_t* ensureTileLoaded(uint64_t cell, size_t& outLen, bool mayRead = tr
             if (g_cache[i].buf && (!lru || g_cache[i].stamp < lru->stamp))
                 lru = &g_cache[i];
         if (!lru) return false;
-        heap_caps_free(lru->buf);
-        g_cacheBytes -= lru->len;
-        *lru = {};
+        freeCached(*lru);
         return true;
     };
     while ((!freeSlot() || g_cacheBytes + len > cacheBudget()) && evictLru()) {}
@@ -387,29 +438,54 @@ const uint8_t* ensureTileLoaded(uint64_t cell, size_t& outLen, bool mayRead = tr
     victim->stamp = ++g_clock;
     g_cacheBytes += len;
     outLen = len;
+
+    // The companion .poi file, read in the same visit so it shares the slot.
+    // A missing file is the normal case for tiles built before POIs (or by a
+    // builder that has none) and simply means no POIs. It is small — a few KB
+    // in a dense city — so it is counted against the byte budget but not
+    // evicted for: the next load makes room for both.
+    char ppath[96];
+    tilePathForCell(cell, ppath, sizeof(ppath), ".poi");
+    sdLock();
+    if (sdExists(ppath)) {
+        File pf = SD.open(ppath, FILE_READ);
+        size_t plen = pf ? pf.size() : 0;
+        uint8_t* pbuf = (pf && plen >= map_tiles::POI_HEADER_LEN)
+                            ? (uint8_t*)heap_caps_malloc(plen, MALLOC_CAP_SPIRAM)
+                            : nullptr;
+        if (pbuf && (pf.read(pbuf, plen) != plen ||
+                     !map_tiles::poiFileValid(pbuf, plen))) {
+            heap_caps_free(pbuf);
+            pbuf = nullptr;
+        }
+        if (pf) pf.close();
+        if (pbuf) {
+            victim->poi = pbuf;
+            victim->poiLen = plen;
+            g_cacheBytes += plen;
+        }
+    }
+    sdUnlock();
+    if (poiOut) *poiOut = victim->poi;
+    if (poiLenOut) *poiLenOut = victim->poiLen;
     return buf;
 }
 
 // Interpolate elevation from a blob's ELV1 grid (appended after the tile data).
 // Returns NAN if the blob has no elevation block covering (lat, lon).
 float elevFromBlob(const uint8_t* b, size_t len, double lat, double lon) {
-    if (len < 36 || memcmp(b, "EBM2", 4) != 0) return NAN;
-    int32_t nx = rd<int32_t>(b + 28), ny = rd<int32_t>(b + 32);
-    const uint8_t* index = b + 36;
-    size_t maxEnd = 36 + (size_t)nx * ny * 8;      // end of the tile data
-    for (int k = 0; k < nx * ny; ++k) {
-        uint32_t off = rd<uint32_t>(index + (size_t)k * 8);
-        uint32_t l = rd<uint32_t>(index + (size_t)k * 8 + 4);
-        if (off && (size_t)off + l > maxEnd) maxEnd = (size_t)off + l;
-    }
-    if (maxEnd + 44 > len || memcmp(b + maxEnd, "ELV1", 4) != 0) return NAN;
+    // End of the tile data, read only from the parts of the index inside the
+    // blob (0: a header no reader can trust). This runs every few seconds on
+    // any screen with a fix, so a damaged tile under the rider must not crash.
+    const size_t maxEnd = map_tiles::tileDataEnd(b, len);
+    if (!maxEnd || len - maxEnd < 44 || memcmp(b + maxEnd, "ELV1", 4) != 0) return NAN;
     const uint8_t* p = b + maxEnd + 4;
     int32_t gw = rd<int32_t>(p), gh = rd<int32_t>(p + 4);
     double s = rd<double>(p + 8), w = rd<double>(p + 16);
     double n = rd<double>(p + 24), e = rd<double>(p + 32);
     const uint8_t* grid = p + 40;
     if (gw < 2 || gh < 2 || e <= w || n <= s) return NAN;
-    if (maxEnd + 44 + (size_t)gw * gh * 2 > len) return NAN;
+    if ((uint64_t)gw * (uint64_t)gh * 2 > (uint64_t)(len - maxEnd - 44)) return NAN;
 
     double fx = (lon - w) / (e - w) * (gw - 1);
     double fy = (lat - s) / (n - s) * (gh - 1);
@@ -433,9 +509,6 @@ namespace map_store {
 
 void begin(double lat, double lon) {
     MapGuard g;
-    sdLock();
-    if (!SD.exists(MAP_DIR)) SD.mkdir(MAP_DIR);
-    sdUnlock();
     // No tile scan. Tiles are found by computing their H3 ids from the
     // position, so boot only has to index the handful of whole maps.
     scanMaps();
@@ -448,8 +521,7 @@ void releaseCache() {
     MapGuard g;
     for (int i = 0; i < CACHE_N; ++i) {
         if (!g_cache[i].buf) continue;
-        heap_caps_free(g_cache[i].buf);
-        g_cache[i] = {};
+        freeCached(g_cache[i]);
     }
     g_cacheBytes = 0;
 }
@@ -461,8 +533,7 @@ void rescanCard() {
     forgetAllPresence();
     for (int i = 0; i < CACHE_N; ++i) {
         if (!g_cache[i].buf) continue;
-        heap_caps_free(g_cache[i].buf);
-        g_cache[i] = {};
+        freeCached(g_cache[i]);
     }
     g_cacheBytes = 0;
     scanMaps();
@@ -512,8 +583,9 @@ void renderInto(double lat, double lon, float metersPerPixel, int centerX,
     int drawn = 0;
     for (int a = 0; a < lim; ++a) {
         if (a && keepGoing && !keepGoing()) { out.partial = true; break; }
-        size_t len;
-        const uint8_t* b = ensureTileLoaded(sel[a], len, !cachedOnly);
+        size_t len, poiLen;
+        const uint8_t* poi;
+        const uint8_t* b = ensureTileLoaded(sel[a], len, !cachedOnly, &poi, &poiLen);
         if (!b) {
             // On a cached-only pass this means "not in RAM yet", not "no tile":
             // the frame is incomplete and the caller owes us a full one.
@@ -523,6 +595,9 @@ void renderInto(double lat, double lon, float metersPerPixel, int centerX,
         drawn++;
         map_tiles::projectBlobInto(b, len, lat, lon, metersPerPixel,
                                    centerX, centerY, rotateDeg);
+        if (poi)
+            map_tiles::projectPoisInto(poi, poiLen, lat, lon, metersPerPixel,
+                                       centerX, centerY, rotateDeg);
         // Let the rest of the system run. Costs a tick per tile against reads
         // measured in tens of milliseconds, and it keeps a slow frame from
         // starving the idle task into a watchdog reset. Nothing to yield for on
@@ -614,8 +689,8 @@ static bool writeAll(const char* what, const char* path,
 
 bool saveAndActivate(const char* name, const uint8_t* data, size_t len) {
     MapGuard g;
-    if (len < 36 || memcmp(data, "EBM2", 4) != 0) {
-        diag::log("map save rejected: not EBM2 (%u bytes)", (unsigned)len);
+    if (!map_tiles::tileValid(data, len)) {
+        diag::log("map save rejected: not a valid EBM2 (%u bytes)", (unsigned)len);
         return false;
     }
     char path[80];
@@ -623,7 +698,7 @@ bool saveAndActivate(const char* name, const uint8_t* data, size_t len) {
     if (!strstr(path, ".ebm")) strncat(path, ".ebm", sizeof(path) - strlen(path) - 1);
 
     sdLock();
-    if (!SD.exists(MAP_DIR)) SD.mkdir(MAP_DIR);
+    if (!sdExists(MAP_DIR)) SD.mkdir(MAP_DIR);
     bool ok = writeAll("map", path, data, len);
     sdUnlock();
     if (!ok) return false;
@@ -632,10 +707,51 @@ bool saveAndActivate(const char* name, const uint8_t* data, size_t len) {
     return loadFile(path);
 }
 
-bool saveTile(const char* id, const uint8_t* data, size_t len) {
+// A compaction writes the copy, removes the log, renames the copy. Cut power
+// between the last two and only the copy is left: finish the rename. Both
+// present means the copy may be partial and the log is whole: drop the copy.
+// Once per boot, before the first append or read. Call under sdLock.
+static void verRecover() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (!sdExists(VER_TMP)) return;
+    if (sdExists(VER_PATH)) SD.remove(VER_TMP);
+    else SD.rename(VER_TMP, VER_PATH);
+}
+
+// Append the record for a file just saved. A sender with no version (an older
+// app) still appends one, CLEARED, so a record from an earlier save is not
+// taken for the new file — unless there is no log yet, so nothing to clear.
+// Call under sdLock.
+static void verAppend(uint64_t cell, bool poi, size_t len, const char* version) {
+    if (!cell) return;
+    tile_versions::Rec r{};
+    r.cell = cell;
+    r.kind = poi ? 'p' : 'e';
+    r.size = (uint32_t)len;
+    r.type = tile_versions::parse(version, r.value);
+    verRecover();
+    if (r.type == tile_versions::CLEARED && !sdExists(VER_PATH)) return;
+    uint8_t b[tile_versions::REC_LEN];
+    tile_versions::encode(r, b);
+    File f = SD.open(VER_PATH, FILE_APPEND);
+    if (!f) { diag::log("tile version: open failed"); return; }
+    if (f.write(b, sizeof(b)) != sizeof(b)) diag::log("tile version: write failed");
+    f.close();
+}
+
+bool saveTile(const char* id, const uint8_t* data, size_t len, const char* version) {
     MapGuard g;
-    if (len < 36 || memcmp(data, "EBM2", 4) != 0) {
-        diag::log("tile save rejected: not EBM2 (%u bytes)", (unsigned)len);
+    // The same transfer carries a tile's .poi companion: told apart by its
+    // magic, so the phone needs no new BLE opcode to send POIs on their own.
+    const bool isPoi = map_tiles::poiFileValid(data, len);
+    // A tile is checked whole, not just its magic: a header whose grid
+    // overruns the file was once stored and then crashed the map every time
+    // it opened there. Refused, the phone hears PARSE_ERROR and the card keeps
+    // whatever it had.
+    if (!isPoi && !map_tiles::tileValid(data, len)) {
+        diag::log("tile save rejected: not a valid EBM2/EPOI (%u bytes)", (unsigned)len);
         return false;
     }
     // Strip the ".ebm" the caller may have included, then split the id: the
@@ -644,17 +760,18 @@ bool saveTile(const char* id, const uint8_t* data, size_t len) {
     char bare[48];
     snprintf(bare, sizeof(bare), "%.40s", id);
     if (char* dot = strstr(bare, ".ebm")) *dot = 0;
+    if (char* dot = strstr(bare, ".poi")) *dot = 0;
 
     char dir[80];
     tileDirFor(bare, dir, sizeof(dir));
     const char* leaf = (strlen(dir) > strlen(TILE_DIR)) ? bare + TILE_PREFIX_LEN
                                                         : bare;
     char path[96];
-    snprintf(path, sizeof(path), "%s/%s.ebm", dir, leaf);
+    snprintf(path, sizeof(path), "%s/%s%s", dir, leaf, isPoi ? ".poi" : ".ebm");
 
     sdLock();
-    if (!SD.exists(MAP_DIR)) SD.mkdir(MAP_DIR);
-    if (!SD.exists(TILE_DIR)) SD.mkdir(TILE_DIR);
+    if (!sdExists(MAP_DIR)) SD.mkdir(MAP_DIR);
+    if (!sdExists(TILE_DIR)) SD.mkdir(TILE_DIR);
     // Remember the last directory we ensured exists. A bulk transfer is one
     // geographic area, so this collapses to a SINGLE exists+mkdir for the whole
     // batch instead of a pair of FAT metadata operations per tile — fewer writes
@@ -662,14 +779,18 @@ bool saveTile(const char* id, const uint8_t* data, size_t len) {
     {
         static char ensured[80] = "";
         if (strcmp(ensured, dir) != 0) {
-            if (!SD.exists(dir)) SD.mkdir(dir);
+            if (!sdExists(dir)) SD.mkdir(dir);
             snprintf(ensured, sizeof(ensured), "%s", dir);
         }
     }
-    bool ok = writeAll("tile", path, data, len);
+    bool ok = writeAll(isPoi ? "poi" : "tile", path, data, len);
+    // After the file, so a cut in between leaves the previous record, which
+    // the new file's size then disowns (unless the two sizes match exactly).
+    if (ok) verAppend(tile_versions::cellFromId(bare), isPoi, len, version);
     sdUnlock();
     if (!ok) return false;
-    diag::log("tile saved: %s (%u KB)", path, (unsigned)(len / 1024));
+    diag::log("tile saved: %s (%u KB) %s", path, (unsigned)(len / 1024),
+              version ? version : "");
     // Renders immediately: forget the cached "no tile here" and any stale blob
     // for this cell, and the next frame that wants it reads the new file.
     if (uint64_t cell = h3_from_id(bare)) {
@@ -686,6 +807,20 @@ bool hasTile(const char* id) {
     if (char* dot = strstr(bare, ".ebm")) *dot = 0;
     uint64_t cell = h3_from_id(bare);
     return cell && tileExists(cell);
+}
+
+uint32_t generation() { return g_generation; }
+
+bool coversView(double lat, double lon, float metersPerPixel) {
+    MapGuard g;
+    static uint64_t sel[MAP_TILE_BUDGET];
+    int wanted = 0;
+    const int n = mapSelectCells(lat, lon, metersPerPixel, 0.0f, MAP_TILE_BUDGET, sel, &wanted);
+    if (wanted > n) return false;
+    for (int i = 0; i < n; ++i) {
+        if (!tileExists(sel[i])) return false;
+    }
+    return n > 0;
 }
 
 bool coversPosition(double lat, double lon) {
@@ -708,61 +843,154 @@ float elevationAt(double lat, double lon) {
 
 // The one call that still walks the card, because "what have you got?" cannot
 // be computed — the phone asks so it can skip re-sending tiles the device
-// already holds. Cheap by comparison with the old boot scan: this reads
-// directory NAMES only and never opens a tile, since the name is the id.
-// On demand, from the BLE server task, never on the boot path.
-int listTileIds(char out[][24], int maxOut) {
-    MapGuard g;
+// already holds. It reads directory entries only and never opens a tile, since
+// the name is the id. On demand, from the phone link, never on the boot path.
+// `ext` ".poi" lists the tiles that have a cycling-POI file instead.
+//
+// FatFs's own f_readdir, not File::openNextFile: that wraps every entry in a
+// File, which stat()s and fopen()s it by path, and each of those is a FatFs
+// search of the directory from the top — quadratic in the directory's size. At
+// the card's 4 MHz every byte of that is busy-waited, so on a card with ~200
+// tiles the walk ran for seconds on core 0 and the task watchdog reset the
+// device (Memfault dumps, Oct 2026: link task in SPI transfers inside
+// sendTileList, every time an app connected). Same drive lookup as
+// ride_recorder's listRides. And not under MapGuard: nothing here touches the
+// tile cache.
+int listTileIds(char out[][24], int maxOut, const char* ext, uint32_t* sizes) {
     int n = 0;
-    int seen = 0;
+    // Heap, not stack: FILINFO carries a 256-byte long-name buffer, and the
+    // link task's stack is not big. One for each directory level.
+    struct Walk { FF_DIR dir; FILINFO fi; };
+    Walk* w = (Walk*)heap_caps_malloc(2 * sizeof(Walk), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!w) w = (Walk*)malloc(2 * sizeof(Walk));
+    if (!w) return 0;
+    uint32_t since = millis();
     sdLock();
-    // Yield every so often. This walk is the one card operation left on a
-    // request path, it runs on the BLE server task, and it grows with the card:
-    // opening the Maps screen asks for it (refreshDeviceTiles), so at 150+ tiles
-    // it was seconds of uninterrupted SD work and the task watchdog reset the
-    // device before the reply was ever sent — which is why the log shows tile
-    // list requests simply stopping rather than failing.
-    auto breathe = [&]() { if ((++seen & 0x1F) == 0) vTaskDelay(1); };
-    auto take = [&](const char* prefix, const char* base) {
-        if (n >= maxOut || !strstr(base, ".ebm")) return;
+    // Never hold the card (and core 0) for long: the LoRa radio and the ride
+    // recorder share the bus, and core 0's idle task must run within 5 s.
+    auto breathe = [&]() {
+        if (millis() - since < 30) return;
+        sdUnlock();
+        vTaskDelay(pdMS_TO_TICKS(2));
+        sdLock();
+        since = millis();
+    };
+    auto take = [&](const char* prefix, const char* base, uint32_t size) {
+        if (n >= maxOut || !strstr(base, ext)) return;
         snprintf(out[n], 24, "%s%s", prefix, base);
-        if (char* dot = strstr(out[n], ".ebm")) *dot = 0;
+        if (char* dot = strstr(out[n], ext)) *dot = 0;
+        if (sizes) sizes[n] = size;   // from the directory entry: no extra I/O
         n++;
     };
-    auto walk = [&](const char* path, const char* prefix) {
-        File d = SD.open(path);
-        if (!d) return;
-        for (File f = d.openNextFile(); f && n < maxOut; f = d.openNextFile()) {
-            if (!f.isDirectory()) {
-                const char* nm = f.name();
-                const char* base = strrchr(nm, '/');
-                take(prefix, base ? base + 1 : nm);
-            }
-            f.close();
-            breathe();
-        }
-        d.close();
-    };
-    walk(TILE_DIR, "");                       // legacy flat cards
-    File d = SD.open(TILE_DIR);
-    if (d) {
-        for (File e = d.openNextFile(); e && n < maxOut; e = d.openNextFile()) {
-            if (e.isDirectory()) {
-                const char* nm = e.name();
-                const char* base = strrchr(nm, '/');
-                char sub[16], full[96];
-                snprintf(sub, sizeof(sub), "%s", base ? base + 1 : nm);
-                snprintf(full, sizeof(full), "%s/%s", TILE_DIR, sub);
-                e.close();
-                walk(full, strlen(sub) == TILE_PREFIX_LEN ? sub : "");
+    int drive = -1;
+    for (int drv = 0; drv < FF_VOLUMES && drive < 0; ++drv) {
+        char path[32];
+        snprintf(path, sizeof(path), "%d:%s", drv, TILE_DIR);
+        if (f_opendir(&w[0].dir, path) == FR_OK) drive = drv;
+    }
+    if (drive >= 0) {
+        // Flat tiles straight in TILE_DIR (legacy cards), and the prefix
+        // directories, each walked as it comes up.
+        while (n < maxOut && f_readdir(&w[0].dir, &w[0].fi) == FR_OK && w[0].fi.fname[0]) {
+            const char* name = w[0].fi.fname;
+            if (!(w[0].fi.fattrib & AM_DIR)) {
+                take("", name, (uint32_t)w[0].fi.fsize);
+                breathe();
                 continue;
             }
-            e.close();
+            char sub[16], path[64];
+            snprintf(sub, sizeof(sub), "%s", name);
+            snprintf(path, sizeof(path), "%d:%s/%s", drive, TILE_DIR, sub);
+            const char* prefix = strlen(sub) == TILE_PREFIX_LEN ? sub : "";
+            if (f_opendir(&w[1].dir, path) == FR_OK) {
+                while (n < maxOut && f_readdir(&w[1].dir, &w[1].fi) == FR_OK && w[1].fi.fname[0]) {
+                    if (!(w[1].fi.fattrib & AM_DIR))
+                        take(prefix, w[1].fi.fname, (uint32_t)w[1].fi.fsize);
+                    breathe();
+                }
+                f_closedir(&w[1].dir);
+            }
+            breathe();
         }
-        d.close();
+        f_closedir(&w[0].dir);
     }
     sdUnlock();
+    free(w);
     return n;
+}
+
+void tileVersions(const char (*ids)[24], const uint32_t* sizes, int n, bool poi,
+                  char (*vers)[24]) {
+    for (int i = 0; i < n; ++i) vers[i][0] = 0;
+    if (n <= 0) return;
+    // The whole log into PSRAM, one chunk per sdLock so the recorder's 1 Hz FIT
+    // append never queues behind it. Bounded: at the 4096-tile list cap a
+    // compacted log is 8192 x 24 B = 192 KB; this allows several times that.
+    constexpr size_t LOG_MAX = 1024 * 1024;
+    uint8_t* log = nullptr;
+    size_t len = 0;
+    sdLock();
+    verRecover();
+    File f = SD.open(VER_PATH);
+    if (f) {
+        size_t size = f.size();
+        if (size > LOG_MAX) size = LOG_MAX;   // the rest is ignored until compacted
+        size -= size % tile_versions::REC_LEN;
+        log = size ? (uint8_t*)heap_caps_malloc(size, MALLOC_CAP_SPIRAM) : nullptr;
+        while (log && len < size) {
+            size_t want = size - len < 8192 ? size - len : 8192;
+            int got = f.read(log + len, want);
+            if (got <= 0) break;
+            len += (size_t)got;
+            if (len < size) { sdUnlock(); vTaskDelay(1); sdLock(); }
+        }
+        f.close();
+    }
+    sdUnlock();
+    if (!log) return;
+
+    const int slots = (int)(len / tile_versions::REC_LEN);
+    auto* recs = (tile_versions::Rec*)heap_caps_malloc(
+        (size_t)(slots ? slots : 1) * sizeof(tile_versions::Rec), MALLOC_CAP_SPIRAM);
+    if (!recs) { heap_caps_free(log); return; }
+    const int live = tile_versions::latest(recs, tile_versions::decodeAll(log, len, recs));
+    heap_caps_free(log);
+
+    int found = 0;
+    const uint8_t kind = poi ? 'p' : 'e';
+    for (int i = 0; i < n; ++i) {
+        const tile_versions::Rec* r =
+            tile_versions::find(recs, live, tile_versions::cellFromId(ids[i]), kind);
+        if (!r || (sizes && r->size != sizes[i])) continue;
+        tile_versions::format(r->type, r->value, vers[i], 24);
+        ++found;
+    }
+
+    // Mostly superseded (or torn) records: rewrite just the live ones. Write
+    // the copy, then swap it in (verRecover finishes a swap cut short).
+    if (tile_versions::wantsCompaction(slots, live)) {
+        uint32_t t0 = millis();
+        sdLock();
+        SD.remove(VER_TMP);
+        File out = SD.open(VER_TMP, FILE_WRITE);
+        bool ok = (bool)out;
+        uint8_t b[tile_versions::REC_LEN];
+        for (int i = 0; ok && i < live; ++i) {
+            tile_versions::encode(recs[i], b);
+            ok = out.write(b, sizeof(b)) == sizeof(b);
+        }
+        if (out) out.close();
+        ok = ok && SD.remove(VER_PATH) && SD.rename(VER_TMP, VER_PATH);
+        if (!ok && !sdExists(VER_PATH)) SD.rename(VER_TMP, VER_PATH);
+        else if (!ok) SD.remove(VER_TMP);
+        sdUnlock();
+        diag::log("tile version log %s: %d -> %d records in %ums",
+                  ok ? "compacted" : "compaction FAILED", slots, live,
+                  (unsigned)(millis() - t0));
+    }
+    heap_caps_free(recs);
+    diag::log("%s versions: %d of %d known (%d records)", poi ? "poi" : "tile",
+              found, n, slots);
 }
 
 uint32_t sdFreeKB() {

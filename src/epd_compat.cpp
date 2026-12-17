@@ -6,6 +6,11 @@
 
 #include "epd_compat.h"
 #include "vfont.h"
+#include "power_mgmt.h"
+
+#ifdef ARDUINO
+#include <esp_timer.h>   // panel hold timer (device-only section below)
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -140,9 +145,48 @@ void epd_draw_line(int x0, int y0, int x1, int y1, uint8_t color, uint8_t* fb) {
     }
 }
 
+// Fills a run of native rows directly instead of going through epd_draw_pixel.
+// The per-pixel path costs a rotation and a read-modify-write for every pixel,
+// and in the portrait rotation the UI uses, each drawn row is a native COLUMN,
+// so consecutive writes land 480 bytes apart in PSRAM. Clearing the screen that
+// way took most of the boot screen's ~215 ms render. A rect maps to a rect under
+// every rotation, so clip it once, rotate two corners and memset whole bytes,
+// with a nibble write at each odd end. The pixels written are exactly the ones
+// the per-pixel loop wrote: it dropped whatever rotateToNative() rejected, and
+// clipping to the rotated bounds rejects the same pixels.
 void epd_fill_rect(EpdRect rect, uint8_t color, uint8_t* fb) {
-    for (int y = 0; y < rect.height; ++y)
-        epd_draw_hline(rect.x, rect.y + y, rect.width, color, fb);
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const int W = epd_rotated_display_width(), H = epd_rotated_display_height();
+    // 64-bit ends, so a rect reaching past INT_MAX clips instead of wrapping.
+    const long long x0 = rect.x < 0 ? 0 : rect.x;
+    const long long y0 = rect.y < 0 ? 0 : rect.y;
+    long long x1 = (long long)rect.x + rect.width;
+    long long y1 = (long long)rect.y + rect.height;
+    if (x1 > W) x1 = W;
+    if (y1 > H) y1 = H;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    int ax, ay, bx, by;
+    rotateToNative((int)x0, (int)y0, ax, ay);
+    rotateToNative((int)x1 - 1, (int)y1 - 1, bx, by);
+    const int nx0 = ax < bx ? ax : bx, nx1 = ax < bx ? bx : ax;   // inclusive
+    const int ny0 = ay < by ? ay : by, ny1 = ay < by ? by : ay;
+
+    const uint8_t lo = color >> 4, hi = color & 0xF0;   // as putNative() writes
+    const uint8_t full = hi | lo;
+    for (int ny = ny0; ny <= ny1; ++ny) {
+        uint8_t* row = &fb[(size_t)ny * kBytesPerRow];
+        int nx = nx0;
+        if (nx & 1) {                                    // odd start: high nibble
+            row[nx >> 1] = (row[nx >> 1] & 0x0F) | hi;
+            ++nx;
+        }
+        const int pairs = (nx1 + 1 - nx) / 2;            // whole bytes
+        if (pairs > 0) memset(&row[nx >> 1], full, (size_t)pairs);
+        nx += pairs * 2;
+        if (nx <= nx1)                                   // even end: low nibble
+            row[nx >> 1] = (row[nx >> 1] & 0xF0) | lo;
+    }
 }
 
 void epd_draw_rect(EpdRect rect, uint8_t color, uint8_t* fb) {
@@ -485,11 +529,16 @@ EpdRect epd_get_string_rect(const EpdFont* font, const char* string, int x, int 
 #include <Arduino.h>
 #include <Wire.h>
 #include <esp_heap_caps.h>
+#include <driver/gpio.h>
+#include <soc/gpio_periph.h>
 
 #include "EPD_Painter_presets.h"
 #include "EPD_Painter.h"
 
 #include "config.h"
+#include "epd_scan.h"
+#include "i2c_bus.h"
+#include "diag.h"
 
 namespace {
 
@@ -645,6 +694,7 @@ bool epdc_begin() {
         return false;
     }
     g_painter = &painter;
+    painter.setIdleTimeout(PANEL_IDLE_OFF_S);
 
     epd_set_rotation(DISPLAY_ROTATION);
     Serial.printf("[epdc] ready: %d grey levels, internal left=%u psram left=%u\n",
@@ -685,8 +735,116 @@ static void expandLevels() {
 #define PAINT_TRACE(msg) ((void)0)
 #endif
 
+// --- Light sleep and the panel driver's I2C ---------------------------------
+//
+// Every paint or clear makes the driver raise the panel rails (PCA9535 control
+// lines + TPS65185 enable, over I2C, on the calling task) and re-arm a
+// countdown; its `panel_idle_off` task ticks that down at 1 Hz and lowers the
+// rails again (more I2C) when it reaches zero. None of that goes through
+// i2cLock(), so PR #83's "hold light sleep off across I2C" never covered it —
+// and a transaction gated by light sleep mid-way leaves the I2C peripheral
+// re-asserting an interrupt it cannot clear. The 2026-09-25 08:07 ride reset
+// (dump memfault-8622fb96…) is core 0 in the level-1 dispatcher straight after
+// the I2C ISR, core 1 idle, on a build that already had #83.
+//
+// So: hold light sleep off from the first drive until the driver has had its
+// idle-off tick — the idle timeout plus a two-second margin for the 1 Hz task
+// phase and the powerOff transaction — re-armed by every drive. Nothing here
+// touches the dependency; it wraps the calls we already make.
+namespace {
+#ifndef PANEL_IDLE_OFF_S
+constexpr int kPanelIdleOffS = 5;          // the driver's default (_idle_timeout_s)
+#else
+constexpr int kPanelIdleOffS = PANEL_IDLE_OFF_S;
+#endif
+constexpr uint64_t kPanelHoldUs = (uint64_t)(kPanelIdleOffS + 2) * 1000000ULL;
+
+portMUX_TYPE g_holdMux = portMUX_INITIALIZER_UNLOCKED;
+bool g_holdHeld = false;
+esp_timer_handle_t g_holdTimer = nullptr;
+
+void panelHoldExpired(void*) {
+    bool release = false;
+    portENTER_CRITICAL(&g_holdMux);
+    if (g_holdHeld) { g_holdHeld = false; release = true; }
+    portEXIT_CRITICAL(&g_holdMux);
+    if (release) power_mgmt::busyRelease();
+}
+
+// Called at the top of every drive. Takes the hold once (while power
+// management is up — before that the count would go unbalanced, see
+// busyReady) and pushes the release out to idle-off + margin from now.
+void panelHoldArm() {
+    if (!g_holdTimer) {
+        const esp_timer_create_args_t args = {
+            .callback = panelHoldExpired, .arg = nullptr,
+            .dispatch_method = ESP_TIMER_TASK, .name = "panel_hold", .skip_unhandled_events = false,
+        };
+        if (esp_timer_create(&args, &g_holdTimer) != ESP_OK) return;
+    }
+    bool take = false;
+    portENTER_CRITICAL(&g_holdMux);
+    if (!g_holdHeld && power_mgmt::busyReady()) { g_holdHeld = true; take = true; }
+    const bool held = g_holdHeld;
+    portEXIT_CRITICAL(&g_holdMux);
+    if (take) power_mgmt::busyAcquire();
+    if (held) {
+        esp_timer_stop(g_holdTimer);            // no-op when not running
+        esp_timer_start_once(g_holdTimer, kPanelHoldUs);
+    }
+}
+}  // namespace
+
+static EpdScan* g_scan = nullptr;
+static bool g_scanOn = false;
+
+// The rest of the driver's entry points read the screenbuffer or take over the panel,
+// so what has been posted goes out first. Far past the longest frame, and bounded so
+// nothing here can turn into a hang.
+static void scanFinish() {
+    if (g_scan && !g_scan->waitIdle(2000)) Serial.println("[epdc] scan did not finish in 2 s");
+}
+
+bool epdc_scan_enable(bool on) {
+    if (!g_painter) return false;
+    if (on && !g_scan) {
+        static EpdScan scan(*g_painter);
+        if (!scan.begin()) {
+            Serial.println("[epdc] panel scan unavailable, staying on the driver");
+            return false;
+        }
+        g_scan = &scan;
+    }
+    scanFinish();
+    g_scanOn = on;
+    return true;
+}
+
+bool epdc_scan_enabled() { return g_scanOn; }
+
+bool epdc_row_skip(bool on) {
+    if (!g_painter) return false;
+    g_painter->setSkipFloatRows(on);
+    return true;
+}
+
+bool epdc_row_skip_enabled() { return g_painter && g_painter->skipFloatRows(); }
+
+bool epdc_scan_tune(int drivePasses, int prime) {
+    return g_scan && g_scan->tune(drivePasses, prime);
+}
+
+void epdc_scan_report() {
+    if (g_scan) g_scan->report();
+}
+
 void epdc_paint() {
     if (!g_painter) return;
+    panelHoldArm();
+    if (g_scanOn) {
+        g_scan->post(g_fb4, g_lut);
+        return;
+    }
     PAINT_TRACE("expand enter");
     expandLevels();
     PAINT_TRACE("expand done, paint enter");
@@ -696,6 +854,11 @@ void epdc_paint() {
 
 void epdc_clear_dirty(int tolerance) {
     if (!g_painter) return;
+    panelHoldArm();
+    scanFinish();
+    // The primed erase first, then the driver's scrub finds those rectangles white
+    // and spends its passes on the kick, the one drive unchanged pixels ever get.
+    if (g_scanOn) g_scan->eraseDirty(g_fb4, g_lut, tolerance);
     // clearDirtyAreas() compacts this frame into the driver's paintbuffer to
     // diff it against the screenbuffer, then whitens the rectangles that differ.
     // It does NOT paint the new content — paint() recompacts the same frame, so
@@ -704,8 +867,36 @@ void epdc_clear_dirty(int tolerance) {
     g_painter->clearDirtyAreas(g_levels, tolerance, EPD_Painter::ClearMode::SOFT);
 }
 
+void epdc_scrub_bits(const uint8_t* bits) {
+    if (!g_painter || !g_scanOn || !bits) return;
+    panelHoldArm();
+    scanFinish();
+    g_scan->eraseBits(bits);
+}
+
+void epdc_clear_rects(const EpdRect* rects, int count) {
+    if (!g_painter || !g_scanOn || count <= 0) return;
+    constexpr int kMaxRects = 16;
+    EPD_Painter::Rect native[kMaxRects];
+    int n = 0;
+    for (int i = 0; i < count && n < kMaxRects; ++i) {
+        int ax, ay, bx, by;
+        const EpdRect& r = rects[i];
+        if (!rotateToNative(r.x, r.y, ax, ay) ||
+            !rotateToNative(r.x + r.width - 1, r.y + r.height - 1, bx, by)) continue;
+        const int x0 = ax < bx ? ax : bx, y0 = ay < by ? ay : by;
+        const int x1 = ax < bx ? bx : ax, y1 = ay < by ? by : ay;
+        native[n++] = {(int16_t)x0, (int16_t)y0, (int16_t)(x1 - x0 + 1), (int16_t)(y1 - y0 + 1)};
+    }
+    if (!n) return;
+    panelHoldArm();
+    scanFinish();
+    g_painter->clear(native, n, EPD_Painter::ClearMode::HARD);
+}
+
 void epdc_paint_wait() {
     if (!g_painter) return;
+    scanFinish();
     // paintIdle() is paintStage == 0, i.e. the paint task has finished driving
     // and gone back to waiting. Bounded so a wedged driver can never turn a
     // power-off into a hang — a truncated farewell screen beats a device that
@@ -740,9 +931,125 @@ void epdc_power_off_wait() {
     vTaskDelay(pdMS_TO_TICKS(6500));
 }
 
+namespace {
+// Board addresses (vendor README: PCA9535PW at 0x20; TPS65185 at 0x68). The
+// driver's own copies live inside its config; these are the same bus and chips.
+constexpr uint8_t kPcaAddr = 0x20;
+constexpr uint8_t kTpsAddr = 0x68;
+constexpr uint8_t kPcaOut1 = 0x03;    // output port 1: panel control lines
+constexpr uint8_t kTpsEnable = 0x01;
+constexpr uint8_t kTpsPg = 0x0F;
+// Port 1 bits the driver raises to run the panel (epd_painter_powerctl.h):
+// OE bit0, MODE bit1, PWRUP bit3, VCOM bit4, WAKEUP bit5.
+constexpr uint8_t kRailBits = 0x1B;
+constexpr uint8_t kWakeupBit = 0x20;
+
+bool i2cRead8(uint8_t addr, uint8_t reg, uint8_t& val) {
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom(addr, (uint8_t)1) != 1) return false;
+    val = Wire.read();
+    return true;
+}
+bool i2cWrite8(uint8_t addr, uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    Wire.write(val);
+    return Wire.endTransmission() == 0;
+}
+}  // namespace
+
+bool epdc_power_off_verify() {
+    if (!g_painter) return true;
+    uint8_t out1 = 0xFF, en = 0xFF, pg = 0xFF;
+    i2cLock();
+    bool okOut = i2cRead8(kPcaAddr, kPcaOut1, out1);
+    bool okEn = i2cRead8(kTpsAddr, kTpsEnable, en);
+    i2cRead8(kTpsAddr, kTpsPg, pg);
+    // With WAKEUP low the TPS65185 is in SLEEP and does not answer I2C at all,
+    // so a failed read there means asleep, i.e. down, not "unknown". Reading
+    // that as "still up" made every shutdown since #84 log a false NOT DOWN
+    // (tps_enable=0xff is just the untouched initial value).
+    auto isDown = [&] {
+        if (!okOut || (out1 & (kRailBits | kWakeupBit)) != 0) return false;
+        return !okEn || en == 0;
+    };
+    bool down = isDown();
+    diag::log("panel: after idle wait pca_out1=0x%02x tps=%s enable=0x%02x pg=0x%02x -> %s",
+              out1, okEn ? "awake" : "asleep(nack)", en, pg,
+              down ? "down" : "STILL UP, forcing off");
+    if (!down) {
+        // The driver's powerOff(), replayed: rails off at the PMIC first so
+        // nothing bleeds through the panel, then the control lines, then WAKEUP
+        // last so the TPS drops into sleep.
+        i2cWrite8(kTpsAddr, kTpsEnable, 0x00);
+        if (okOut) i2cWrite8(kPcaAddr, kPcaOut1, out1 & ~kRailBits);
+        delay(1);
+        if (okOut) i2cWrite8(kPcaAddr, kPcaOut1, out1 & ~(kRailBits | kWakeupBit));
+        delay(2);
+        okOut = i2cRead8(kPcaAddr, kPcaOut1, out1);
+        okEn = i2cRead8(kTpsAddr, kTpsEnable, en);
+        i2cRead8(kTpsAddr, kTpsPg, pg);
+        down = isDown();
+        diag::log("panel: forced off -> pca_out1=0x%02x tps=%s enable=0x%02x pg=0x%02x -> %s",
+                  out1, okEn ? "awake" : "asleep(nack)", en, pg, down ? "down" : "NOT DOWN");
+    }
+    i2cUnlock();
+    return down;
+}
+
+// The driver leaves the ESP32 side of the panel bus live after powerOff(),
+// because that path only touches the TPS65185 and the expander. powerOn()
+// raised CKV and SPV and nothing lowers them again, and the data/clock lines
+// sit wherever the last row left them, all at drive strength 3.
+// shutdownDevice() then calls gpio_deep_sleep_hold_en(), which freezes EVERY
+// digital pad in its current state for the whole sleep. With the TPS asleep,
+// the panel's logic supply (the TPS V3P3 switch) is off, so a held-high line
+// feeds that dead rail through the gate/source drivers' input clamps. epdiy's
+// poweroff lowered STV and left the bus idle low. That is the difference from
+// the ~2.5 mA "off" measured on the last epdiy build.
+//
+// So: take every panel pin back from LCD_CAM to plain GPIO, drive it LOW at
+// minimum drive strength, and let the deep-sleep hold keep it there. Logs the
+// levels found first as a bitmask: bits 0-7 data0..7, then cl, sph, spv, ckv, le.
+void epdc_park_pins() {
+    if (!g_painter) return;
+    const EPD_Painter::Config& cfg = g_painter->getConfig();
+    int16_t pins[13];
+    int n = 0;
+    for (int i = 0; i < 8; ++i) pins[n++] = cfg.data_pins[i];
+    pins[n++] = cfg.pin_cl;
+    pins[n++] = cfg.pin_sph;
+    pins[n++] = cfg.pin_spv;
+    pins[n++] = cfg.pin_ckv;
+    pins[n++] = cfg.pin_le;
+
+    uint32_t high = 0;
+    for (int i = 0; i < n; ++i) {
+        // Negative = unused; EPD_SR_PIN() values live on a shift register.
+        if (pins[i] < 0 || !GPIO_IS_VALID_OUTPUT_GPIO(pins[i])) continue;
+        const gpio_num_t p = (gpio_num_t)pins[i];
+        PIN_INPUT_ENABLE(GPIO_PIN_MUX_REG[p]);   // read the pad without rerouting its output
+        if (gpio_get_level(p)) high |= 1u << i;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (pins[i] < 0 || !GPIO_IS_VALID_OUTPUT_GPIO(pins[i])) continue;
+        const gpio_num_t p = (gpio_num_t)pins[i];
+        gpio_reset_pin(p);        // detach from LCD_CAM (this enables the pull-up)
+        gpio_pullup_dis(p);
+        gpio_set_drive_capability(p, GPIO_DRIVE_CAP_0);
+        gpio_set_direction(p, GPIO_MODE_OUTPUT);
+        gpio_set_level(p, 0);
+    }
+    diag::log("panel: pins parked low (were high mask=0x%04lx)", (unsigned long)high);
+}
+
 void epdc_clear(int passes) {
     if (!g_painter) return;
     if (passes < 1) passes = 1;
+    panelHoldArm();
+    scanFinish();
     for (int i = 0; i < passes; ++i) {
 #ifdef EPDC_BOOT_WAIT
         // BRING-UP TRACE. EPD_Painter::clear() contains two unbounded waits: a

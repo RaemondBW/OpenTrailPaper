@@ -68,7 +68,13 @@
 // older version invites a tap that silently replaces it with mainline firmware —
 // which is exactly what happened once. Keep this in step with main's version
 // while the branch is unmerged; on merge it goes back to being the real version.
-#define FIRMWARE_VERSION    "v1.20"
+//
+// A nightly build (CI, a push to main that doesn't bump this) overrides it with
+// -DFIRMWARE_VERSION="v1.23-nightly.<commit>", so the apps can tell it from the
+// stable release and from the nightly before it. Bump this to release stable.
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION    "v1.24"
+#endif
 
 // Interrupt watchdog budget, in place of the framework's 300 ms. Light sleep
 // stalls core 0 for the whole sleep call, and with sensor links up a call can
@@ -83,6 +89,14 @@
 // scheduled (with no sensor links the next natural wake can be the 1 Hz GPS
 // burst). Costs a wake every PM_SLEEP_CAP_MS while sleeping. 0 disables.
 #define PM_SLEEP_CAP_MS     400
+
+// Seconds of an idle panel before the driver drops the TPS65185 rails. The
+// driver arms this at DRIVE START and counts at 1 Hz with unknown phase, so the
+// earliest cut is (N-1) s after a drive begins. The longest drive is the ~1.9 s
+// 4-pass boot clear; 4 keeps a full second of margin over it where the stock
+// 5 kept two. Anything shorter needs the countdown moved to drive END, which
+// is a driver patch (see tools/epd_idle_patch.py for the precedent).
+#define PANEL_IDLE_OFF_S    4
 
 // Rider settings
 #define FTP_WATTS           250     // for the power zone bar (Coggan zones)
@@ -156,6 +170,14 @@
 // is the ceiling.
 //   https://bayme.sh/docs/getting-started/recommended-settings/
 #define MESH_HOP_LIMIT      6
+// A direct message that gets no acknowledgement is sent again — the identical
+// bytes — as Meshtastic's ReliableRouter does. A copy lost to a collision (two
+// riders who just met, both announcing, is the common one) would otherwise be
+// gone for good with the tick stuck on "sent". Three sends in all, a few
+// seconds apart (the ack alone is a second of air at LongFast), and then the
+// message is marked failed.
+#define MESH_DM_SENDS        3
+#define MESH_ACK_TIMEOUT_MS  5000
 // Sharing our own position on a channel (off unless the rider turns it on, per
 // channel). The thresholds follow the Bay Area Mesh's smart-position guidance —
 // "minimum 10 minutes" with a "100 to 130" metre trigger — because a position
@@ -169,6 +191,18 @@
 // Re-send even when parked, so somebody who has just joined the channel can see
 // where you are without waiting for you to move.
 #define MESH_POS_HEARTBEAT_MS    (60UL * 60UL * 1000UL)
+// Without a fix of its own the device shares the phone's position instead, if
+// the phone sent one this recently.
+#define MESH_POS_PHONE_MAX_AGE_MS (2UL * 60UL * 1000UL)
+// Where the rest of a private channel's riders are, on the device map. Their
+// positions come at the same 10 minute / hourly pace as ours, so a dot stays
+// solid for two update intervals, then turns hollow (still where they were last
+// heard, but not where they are), and is dropped once it has missed the hourly
+// heartbeat too — by then it says nothing useful about where they are.
+#define MESH_MAP_FRESH_MS        (20UL * 60UL * 1000UL)
+#define MESH_MAP_MAX_AGE_MS      (90UL * 60UL * 1000UL)
+// A text on a private channel pops up over the ride screens for this long.
+#define MESH_NOTICE_MS           10000UL
 
 // How many received/sent messages the device keeps for the phone to pull.
 #define MESH_MSG_HISTORY    48

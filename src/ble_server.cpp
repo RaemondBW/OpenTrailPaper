@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#include "nimble/nimble/host/services/gatt/include/services/gatt/ble_svc_gatt.h"
+#include <ff.h>
 #include <SD.h>
 #include <Update.h>
 #include <esp_heap_caps.h>
@@ -13,7 +15,10 @@
 #include "ride_recorder.h"
 #include "settings.h"
 #include "routes.h"
+#include "segments.h"
 #include "gps_service.h"
+#include "phone_motion.h"
+#include "speed_source.h"
 #include "ble_sensors.h"
 #include "map_select.h"
 #include "workout.h"
@@ -22,11 +27,15 @@
 #include "media.h"
 #include "ams_client.h"
 #include "ble_interval_policy.h"
+#include "ble_pair_guard.h"
 #include "sd_bus.h"
+#include "tile_versions.h"
 #include "usb_storage.h"
 #include "dash_config.h"
 #include "mesh_service.h"
 #include "diag.h"
+#include "ble_shared.h"
+#include "link.h"
 
 namespace {
 
@@ -92,13 +101,22 @@ volatile bool relaxedSleepOk = true;
 volatile bool relaxedSleepOk = false;
 #endif
 volatile bool otaRebootPending = false;
+SemaphoreHandle_t sharedLocMutex = nullptr;
+volatile bool phoneClockSet = false;   // applyPhoneLocation set the system clock    // ble_shared::applyPhoneLocation
+SemaphoreHandle_t sharedTileMutex = nullptr;   // ble_shared::lockTileList
+SemaphoreHandle_t sharedDashMutex = nullptr;   // ble_shared::applyDash
 
 NimBLECharacteristic* settingsChr = nullptr;
 
-// Settings payload (little-endian): { int16 ftpW, int16 tzMin, u8 useMiles,
-// u8 backlight }. Mirrored both ways so the app and device stay in sync.
+// Settings payload (little-endian), mirrored both ways so the app and device
+// stay in sync:
+//   [0] int16 ftpW   [2] int16 tzMin   [4] u8 useMiles   [5] u8 backlight
+//   [6] u8 clock24h  [7] u8 usbDrive   [8] u16 wheel circumference, mm
+// Grown by appending only: a write applies only the fields it is long enough
+// to carry, so an older app (8 bytes) leaves the wheel size alone, and an
+// app only sends the wheel size once it has READ one (i.e. this firmware).
 void writeSettingsValue(NimBLECharacteristic* c) {
-    uint8_t buf[8];
+    uint8_t buf[10];
     int16_t ftp = (int16_t)settings::ftpWatts();
     int16_t tz = (int16_t)settings::tzMinutes();
     memcpy(buf, &ftp, 2);
@@ -107,6 +125,8 @@ void writeSettingsValue(NimBLECharacteristic* c) {
     buf[5] = (uint8_t)settings::backlight();
     buf[6] = settings::clock24h() ? 1 : 0;
     buf[7] = settings::usbDrive() ? 1 : 0;
+    const uint16_t wheel = (uint16_t)settings::wheelCircMm();
+    memcpy(buf + 8, &wheel, 2);
     c->setValue(buf, sizeof(buf));
 }
 
@@ -121,29 +141,34 @@ class SettingsCb : public NimBLECharacteristicCallbacks {
     }
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
         std::string v = c->getValue();
+        // [0xFE 0x55]: the paired phone unpairs itself (the app's "Unpair"
+        // button) — same as Paired Devices > Phone > UNPAIR on the panel.
+        // Settings is WRITE_AUTHEN, so only the paired phone gets here. Too short
+        // to be a settings payload (>= 4 bytes), and older firmware drops it.
+        if (v.size() == 2 && (uint8_t)v[0] == 0xFE && (uint8_t)v[1] == 0x55) {
+            diag::log("ble: unpair requested by the paired phone");
+            ble_server::requestUnpair();
+            return;
+        }
         if (v.size() >= 4) {
-            int16_t ftp = (int16_t)((uint8_t)v[0] | ((uint8_t)v[1] << 8));
-            int16_t tz = (int16_t)((uint8_t)v[2] | ((uint8_t)v[3] << 8));
-            settings::setFtpWatts(ftp);
-            settings::setTzMinutes(tz);
+            ble_shared::SettingsPatch p;
+            p.hasFtp = true;
+            p.ftpW = (int16_t)((uint8_t)v[0] | ((uint8_t)v[1] << 8));
+            p.hasTz = true;
+            p.tzMin = (int16_t)((uint8_t)v[2] | ((uint8_t)v[3] << 8));
             if (v.size() >= 6) {
-                settings::setUseMiles(v[4] != 0);
-                settings::setBacklight((uint8_t)v[5]);
+                p.hasMiles = true;
+                p.useMiles = v[4] != 0;
+                p.hasBacklight = true;
+                p.backlight = (uint8_t)v[5];
             }
-            if (v.size() >= 7) settings::setClock24h(v[6] != 0);
-            if (v.size() >= 8) {
-                settings::setUsbDrive(v[7] != 0);
-                usb_storage::setDriveEnabled(v[7] != 0);   // apply immediately
+            if (v.size() >= 7) { p.hasClock24 = true; p.clock24h = v[6] != 0; }
+            if (v.size() >= 8) { p.hasUsbDrive = true; p.usbDrive = v[7] != 0; }
+            if (v.size() >= 10) {
+                p.hasWheel = true;
+                p.wheelMm = (uint8_t)v[8] | ((uint8_t)v[9] << 8);
             }
-            g_state.with([&](RideState& s) {
-                s.ftpW = (uint16_t)settings::ftpWatts();
-                s.tzMin = (int16_t)settings::tzMinutes();
-                s.useMiles = settings::useMiles();
-                s.clock24h = settings::clock24h();
-            });
-            Serial.printf("[srv] settings set: ftp=%d tz=%d miles=%d bl=%d\n",
-                          settings::ftpWatts(), settings::tzMinutes(),
-                          settings::useMiles(), settings::backlight());
+            ble_shared::applySettings(p);
         }
     }
 };
@@ -219,13 +244,47 @@ class DashCb : public NimBLECharacteristicCallbacks {
 //   [0x01] meta : [u8 flags: bit0 playing][u16 posSec][u16 durSec]
 //                 [title\0artist\0album\0]   (UTF-8, device truncates)
 //   [0x10] art begin : [u16 w][u16 h] — 8-bit grayscale, w*h bytes follow
+//   [0x13] tone art begin : [u16 w][u16 h] — tone indices already dithered
+//                    on the phone, base-5 packed 3 px/byte (media.h)
 //   [0x11] art data  : raw bytes, appended in order
-//   [0x12] art end   : device dithers + repaints (deferred to the server task)
+//   [0x12] art end   : device dithers/unpacks + repaints (server task)
 //   [0x02] clear     : no player / playback ended
+//   [0x04] remote    : [u8 MediaCmd] — the app's MUSIC page buttons, sent on
+//                      to iOS over AMS exactly like the device's own taps (an
+//                      app can only drive the Music app; AMS drives any player).
+//   [0x03] caps?     : device notifies [0xA1][u8 caps]. Older firmware never
+//                      answers, which tells the app to stay on 8-bit art.
 // Device -> phone (notify): [0xA0][MediaCmd] — play/pause, next, prev.
+//                           [0xA1][caps]    — bit0: accepts 0x13 tone art;
+//                                             bit1: forwards AMS tracks (0xA2);
+//                                             bit2: takes [0x04] remote commands.
+//                           [0xA2][title\0artist\0album\0] — the track AMS
+//                              reports, each field cut to 56 bytes. Sent only
+//                              to an app that asked [0x03] on this link (so an
+//                              app that predates it never sees one): once on
+//                              the ask, then on every track change. An iPhone
+//                              app can't see other players' now-playing info,
+//                              so this is how it learns whose art to fetch.
 NimBLECharacteristic* mediaChr = nullptr;
 volatile uint8_t mediaCmdPending = 0;    // MediaCmd queued by the UI task
 volatile bool mediaArtPending = false;   // art fully received -> dither in task
+volatile bool mediaCapsPending = false;  // caps asked -> notify from the task
+volatile bool mediaTrackFeed = false;    // this link's app asked caps -> 0xA2
+constexpr uint8_t MEDIA_CAP_TONE_ART = 0x01;
+constexpr uint8_t MEDIA_CAP_AMS_TRACK = 0x02;
+constexpr uint8_t MEDIA_CAP_REMOTE = 0x04;
+constexpr size_t MEDIA_TRACK_FIELD_MAX = 56;   // 3 fields fit a 185 MTU notify
+
+// Copy at most `cap` bytes of `src` without splitting a UTF-8 sequence, plus
+// the NUL. Returns bytes written including the NUL.
+size_t putTrackField(uint8_t* dst, const char* src, size_t cap) {
+    size_t n = strnlen(src, cap);
+    if (src[n] != 0)   // cut: back off any continuation bytes at the end
+        while (n > 0 && ((uint8_t)src[n] & 0xC0) == 0x80) --n;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+    return n + 1;
+}
 
 class MediaCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
@@ -255,12 +314,20 @@ class MediaCb : public NimBLECharacteristicCallbacks {
             media::setMeta(playing, pos, dur, f[0], f[1], f[2]);
             break;
         }
+        // Art is up to ~90 KB: keep the link at the bulk interval while it
+        // flows, like route and tile uploads. Left to the idle interval it
+        // crawled along at 150-300 ms per connection event.
         case 0x10:
-            if (n >= 5)
-                media::beginArt((int)(p[1] | (p[2] << 8)),
-                                (int)(p[3] | (p[4] << 8)));
+        case 0x13:
+            noteBulk();
+            if (n >= 5) {
+                int w = (int)(p[1] | (p[2] << 8)), h = (int)(p[3] | (p[4] << 8));
+                if (p[0] == 0x13) media::beginToneArt(w, h);
+                else media::beginArt(w, h);
+            }
             break;
         case 0x11:
+            noteBulk();
             media::artData(p + 1, n - 1);
             break;
         case 0x12:
@@ -270,6 +337,14 @@ class MediaCb : public NimBLECharacteristicCallbacks {
             break;
         case 0x02:
             media::clearFromApp();
+            break;
+        case 0x03:
+            mediaCapsPending = true;
+            break;
+        case 0x04:
+            // Queued for the server task, the same hand-off the UI task's
+            // taps use: AMS writes don't belong in a GATT callback.
+            if (n >= 2 && p[1] >= MC_TOGGLE && p[1] <= MC_VOL_DOWN) mediaCmdPending = p[1];
             break;
         }
     }
@@ -285,6 +360,24 @@ class MediaCb : public NimBLECharacteristicCallbacks {
 //                      so the phone can confirm receipt instead of guessing
 //   [0x06] list      : device notifies [0x20][name].. then [0x21] done
 //   [0x07] delete    : rest is a route filename to remove
+//   [0x08] location  : the phone's live fix. Fields are positional and every
+//                      one past lat/lon is optional, so old apps and old
+//                      firmware interoperate (each side ignores what it lacks):
+//                        [i32 lat_e7][i32 lon_e7][u32 utc s][i16 alt m]
+//                        [i16 h-accuracy m][u16 speed cm/s][u16 course 0.01 deg]
+//                      speed/course 0xFFFF = the phone has no valid value
+//                      (iOS reports -1 standing still; Android may lack them).
+//   [0x09] segments begin : the rider's starred Strava segments follow, one
+//                      blob (segment_match.h's format), replacing the set
+//   [0x0A] segments data  : blob bytes, appended in order
+//   [0x0B] segments end   : validate + store -> the device notifies
+//                      [0x25][1 accepted | 2 rejected][u16 count][u8 ver]
+//   [0x0C] segments query : the device notifies [0x25][0][u16 count]
+//                      (0xFFFF = no set yet). Every [0x25] carries a fifth
+//                      byte, the newest blob version the firmware reads
+//                      (2 = with elevation); absent means 1. Firmware before segments
+//                      ignores 0x09..0x0C and never answers, which is how the
+//                      app tells it needs an update.
 constexpr size_t ROUTE_MAX = 256 * 1024;  // 256 KB GPX cap (PSRAM)
 char* routeBuf = nullptr;
 size_t routeLen = 0;
@@ -299,6 +392,15 @@ char routeReqName[48];
 // BLE callback, so 0x05 stashes the outcome here and the server loop notifies.
 volatile bool routeTrackLoaded = false;   // did the last 0x03 track parse OK
 volatile int  pendingRouteAck  = 0;       // 0 none, 1 received-ok, 2 parse-failed
+
+// Starred-segment upload (0x09..0x0C). Buffered here, handed to segments::
+// in the server task (it writes the SD). segAck: 0 none, else the status
+// byte + 1 for the [0x25] notify (so 1 = query answer).
+uint8_t* segBuf = nullptr;
+volatile size_t segLen = 0;
+volatile bool segOverflow = false;
+volatile bool segSubmitPending = false;
+volatile int segAck = 0;
 
 class RouteCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
@@ -345,6 +447,22 @@ class RouteCb : public NimBLECharacteristicCallbacks {
             Serial.printf("[srv] navigation ready: %d maneuvers\n",
                           routes::maneuverCount());
             pendingRouteAck = routeTrackLoaded ? 1 : 2;   // tell the phone
+        } else if (op == 0x09) {  // segments begin
+            if (!segBuf)
+                segBuf = (uint8_t*)heap_caps_malloc(seg::BLOB_MAX, MALLOC_CAP_SPIRAM);
+            segLen = 0;
+            segOverflow = false;
+        } else if (op == 0x0A) {  // segments data
+            if (segBuf && segLen + plen <= seg::BLOB_MAX) {
+                memcpy(segBuf + segLen, payload, plen);
+                segLen += plen;
+            } else {
+                segOverflow = true;
+            }
+        } else if (op == 0x0B) {  // segments end -> validate + store in the task
+            segSubmitPending = true;
+        } else if (op == 0x0C) {  // segments query
+            segAck = 1;
         } else if (op == 0x06) {  // list routes
             routeReq = RREQ_LIST;
         } else if (op == 0x07 && plen > 0) {  // delete route
@@ -354,35 +472,27 @@ class RouteCb : public NimBLECharacteristicCallbacks {
             routeReqName[n] = 0;
             routeReq = RREQ_DELETE;
         } else if (op == 0x08 && plen >= 8) {  // phone's live location
-            int32_t latE7, lonE7;
-            memcpy(&latE7, payload, 4);
-            memcpy(&lonE7, payload + 4, 4);
-            uint32_t utc = 0;
-            bool haveTime = false;
-            if (plen >= 12) { memcpy(&utc, payload + 8, 4); haveTime = utc > 1735689600UL; }
-            int16_t altM = 0;
-            bool haveAlt = false;
-            if (plen >= 14) { memcpy(&altM, payload + 12, 2); haveAlt = true; }
+            ble_shared::PhoneFix fx;
+            memcpy(&fx.latE7, payload, 4);
+            memcpy(&fx.lonE7, payload + 4, 4);
+            if (plen >= 12) { memcpy(&fx.utc, payload + 8, 4); fx.haveUtc = true; }
+            if (plen >= 14) { memcpy(&fx.altM, payload + 12, 2); fx.haveAlt = true; }
             // The app has always sent its horizontal accuracy here; we used to
             // stop parsing before it. The recorder needs it to decide whether a
             // phone position is good enough to go in the ride file.
-            int16_t accM = 0;
-            if (plen >= 16) memcpy(&accM, payload + 14, 2);
-            double lat = latE7 / 1e7, lon = lonE7 / 1e7;
-            // Warm-start the receiver (throttled + no-fix-only inside the task).
-            gps_service::seedPosition(lat, lon, (time_t)utc, haveTime, 5000.0f);
-            settings::setLastPosition(lat, lon);
-            // Stash as the phone fallback fix (used when the device GPS is cold).
-            uint32_t nowMs = millis();
-            g_state.with([&](RideState& st) {
-                st.phoneLat = lat;
-                st.phoneLon = lon;
-                if (haveAlt) st.phoneAltM = (float)altM;
-                st.phoneAccM = accM > 0 ? (float)accM : 0.0f;
-                st.phoneUtc = haveTime ? (time_t)utc : 0;
-                st.phoneFixValid = true;
-                st.phoneFixMs = nowMs;
-            });
+            if (plen >= 16) memcpy(&fx.accM, payload + 14, 2);
+            // Speed + course (newer apps). Absent or 0xFFFF: derive instead.
+            if (plen >= 18) {
+                uint16_t v16;
+                memcpy(&v16, payload + 16, 2);
+                if (v16 != 0xFFFF) fx.speedMs = v16 / 100.0f;
+            }
+            if (plen >= 20) {
+                uint16_t v16;
+                memcpy(&v16, payload + 18, 2);
+                if (v16 != 0xFFFF && v16 < 36000) fx.courseDeg = v16 / 100.0f;
+            }
+            ble_shared::applyPhoneLocation(fx);
         }
     }
 };
@@ -602,8 +712,230 @@ void notifyByte2(uint8_t b) {   // on the route characteristic
 // Negotiated ATT MTU (updated by ServerCb). notify() payloads above
 // (MTU - 3) get truncated, so chunks are sized to fit.
 volatile uint16_t negotiatedMTU = 23;
+// True only while an ADMITTED phone is on the link (see "Fixed pairing"
+// below): a central that has connected but not yet proven it holds our bond
+// is a link, not a phone, and gets no pushes, no fast interval and no status
+// bar icon.
 volatile bool phoneConnected = false;   // updated by ServerCb
 std::atomic<uint32_t> phoneConnectionEpoch{0};
+
+// ---------------------------------------------------------------------------
+// Fixed pairing.
+//
+// The device belongs to one phone, and everything the app can touch goes over
+// a link that phone AUTHENTICATED. Mechanism, and why it is this one:
+//
+//  * Every app characteristic is READ_AUTHEN/WRITE_AUTHEN, and so is every
+//    CCCD (ble_pair_guard_harden: the host creates those, and left them open,
+//    so an unencrypted central could subscribe). The host runs in Secure
+//    Connections Only mode, which makes "authenticated" mean LE Secure
+//    Connections + MITM (the passkey shown on the panel) + a 16-byte key. An
+//    unauthenticated central reads, writes and subscribes to nothing; it gets
+//    Insufficient Authentication, which is also what makes a phone start
+//    pairing on an unpaired device.
+//  * A link is ADMITTED (phoneConnected, pushes, the fast interval, the status
+//    bar icon, AMS) only in onAuthenticationComplete, and only if it is
+//    encrypted AND authenticated AND bonded AND the bond is the paired
+//    phone's (or, unpaired, the new bond this pairing just made). Anything
+//    else is dropped, and a bond it made is deleted. "Just Works" from a
+//    no-IO peer never authenticates, so it can't own the device.
+//  * While a phone bond exists ("paired"), the device refuses until the rider
+//    unpairs — and refuses BEFORE anything that could put a pairing dialog on
+//    a phone:
+//      - an unrecognised central is disconnected in onConnect, before the
+//        security request (that request is what made iOS start pairing and
+//        show its passkey dialog while the panel showed nothing — then iOS
+//        reconnected and asked again, every half second, 2026-10-10).
+//      - a recognised identity that tries to PAIR again (the phone forgot us)
+//        has the request ignored by ble_pair_guard before the pairing
+//        response, and is dropped. NimBLE-Arduino would otherwise delete the
+//        paired phone's bond on the spot and pair whoever asked.
+//      - a recognised identity whose encryption fails (stale or mismatched
+//        keys) is dropped, and its bond KEPT: deleting it would unpair the
+//        device on behalf of whoever sent the bad keys.
+//    The apps see the drop (and the paired flag in the advertisement) and
+//    stop reconnecting, with a message: unpair on the device, then connect.
+//    The paired phone never pairs again — its link encrypts with the stored
+//    keys, silently, in ~100 ms.
+//  * Advertising stays open to everyone. A controller whitelist would keep
+//    strangers from even connecting, but phones connect from resolvable
+//    private addresses that rotate every ~15 min, so the whitelist only works
+//    if the controller's resolving list is populated and address resolution is
+//    on — which nothing on this build verifies, and the failure mode is the
+//    OWNER's phone silently locked out. Accept-then-verify can't fail that way:
+//    the bond lookup that admits the phone is the same one that has always
+//    resolved its RPA for AMS. A stranger costs the paired phone at most a few
+//    seconds of a busy radio, and the apps skip a paired device when scanning
+//    (manufacturer data below says which).
+//  * "Paired" is simply "a phone bond exists" — the bond store is the record,
+//    so there is no second copy to drift from it. Bonds made with a SENSOR
+//    (the device is a central to those, and a sensor may ask for encryption)
+//    are excluded by address. settings::phoneId/phoneName only remember who
+//    the phone is for the panel.
+//  * Migration: a device that already holds phone bonds from before this
+//    change boots paired — every existing phone bond stays admitted until the
+//    rider unpairs (which deletes them all). Phone bonds have been passkey
+//    (MITM) pairings since phone bonding was added, so they authenticate.
+//
+// Unpaired, the first phone to connect and complete passkey pairing becomes
+// the paired phone; the code is on the panel over whatever screen is up.
+
+// Manufacturer data in the advertisement: [0xFFFF company id][0x4F 'O'][flags].
+// flags bit0 = paired. 0xFFFF is the SIG's "no company / testing" id.
+constexpr uint8_t ADV_MAGIC = 0x4F;
+constexpr uint8_t ADV_FLAG_PAIRED = 0x01;
+
+volatile bool linkUp = false;            // a central is connected (admitted or not)
+volatile uint16_t linkHandle = 0xFFFF;
+volatile bool linkAdmitted = false;
+// The peer's identity already had a bond when it connected — i.e. it is a
+// paired phone (or the paired phone re-pairing after it forgot us).
+volatile bool linkPeerKnown = false;
+// This link was refused while paired (see above): its drop is the refusal, not
+// a flaky phone, and says nothing about stale keys.
+volatile bool linkRefused = false;
+volatile bool unpairPending = false;
+volatile bool advDirty = false;          // pairing state changed; re-advertise
+std::atomic<int> phoneBonds{0};          // cached; recomputed on every change
+char phoneNameCache[32] = "";
+
+bool isSensorAddr(const NimBLEAddress& a) {
+    std::string s = a.toString();
+    for (int k = 0; k < ble_sensors::KIND_COUNT; ++k)
+        if (settings::sensorPaired(k, s.c_str())) return true;
+    return false;
+}
+
+int countPhoneBonds() {
+    int n = 0, total = NimBLEDevice::getNumBonds();
+    for (int i = 0; i < total; ++i)
+        if (!isSensorAddr(NimBLEDevice::getBondedAddress(i))) ++n;
+    return n;
+}
+
+void recountPhoneBonds() {
+    int before = phoneBonds.load();
+    int now = countPhoneBonds();
+    phoneBonds = now;
+    if ((before > 0) != (now > 0)) advDirty = true;
+}
+
+// Rebuilds the advertisement from scratch (NimBLE's setters append rather than
+// replace, so changing one byte means starting over) and starts advertising.
+// Name goes in the scan response: flags + a 128-bit UUID + our 6-byte
+// manufacturer field already take 27 of the 31 advertising bytes.
+void applyAdvertising() {
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    adv->reset();
+    adv->addServiceUUID(SVC_UUID);
+    uint8_t mfg[4] = {0xFF, 0xFF, ADV_MAGIC,
+                      (uint8_t)(phoneBonds.load() > 0 ? ADV_FLAG_PAIRED : 0)};
+    adv->setManufacturerData(mfg, sizeof(mfg));
+    adv->enableScanResponse(true);
+    adv->setName("OpenTrailPaper");
+    advDirty = false;
+    NimBLEDevice::startAdvertising();
+}
+
+// Keep a name the panel's fonts can draw: iPhones default to
+// "Raemond’s iPhone" with a typographic apostrophe, which has no glyph.
+void foldName(const char* in, char* out, size_t cap) {
+    size_t n = 0;
+    for (const uint8_t* p = (const uint8_t*)in; *p && n + 1 < cap; ) {
+        if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x98 || p[2] == 0x99)) {
+            out[n++] = '\''; p += 3;           // ‘ ’
+        } else if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x9C || p[2] == 0x9D)) {
+            out[n++] = '"'; p += 3;            // “ ”
+        } else if (*p >= 0x20 && *p < 0x7F) {
+            out[n++] = (char)*p++;
+        } else {
+            ++p;                               // other UTF-8: drop the byte
+        }
+    }
+    while (n && out[n - 1] == ' ') --n;
+    out[n] = 0;
+}
+
+// Refuse a link while paired. Reason 0x05 (Authentication Failure) is what
+// Android reports as the disconnect status, so the app can tell a refusal from
+// a drop. A stranger's phone may retry every half second for as long as its
+// app is open, so the log line is rate-limited.
+void kickLink(uint16_t handle, const char* why, bool phoneSlot = true) {
+    static uint32_t lastLogMs = 0, suppressed = 0;
+    if (phoneSlot) linkRefused = true;
+    if (lastLogMs == 0 || millis() - lastLogMs > 30000) {
+        diag::log("ble: refusing phone link (%s) — the device is paired with "
+                  "another phone; unpair it in Paired Devices > Phone "
+                  "(%lu more refusal(s) not logged)", why, (unsigned long)suppressed);
+        lastLogMs = millis();
+        suppressed = 0;
+    } else {
+        ++suppressed;
+    }
+    NimBLEDevice::getServer()->disconnect(handle, BLE_ERR_AUTH_FAIL);
+}
+
+// ble_pair_guard asks this when a peer we hold a bond for sends a pairing
+// request (NimBLE host task). Paired: always refuse — it is the paired
+// phone's identity having forgotten us, or someone presenting that identity,
+// and either way the answer is "unpair on the device first". Unpaired the
+// only bonds are sensors', and a sensor is never the central on this server.
+bool refuseRepeatPairing(uint16_t handle) {
+    if (phoneBonds.load() == 0) return false;
+    kickLink(handle, "the paired phone tried to pair again — it forgot this "
+                     "device");
+    return true;
+}
+
+// Server task: delete every phone bond and reopen pairing.
+//
+// Phones hand over an IRK when they pair, and ble_gap_unpair will not delete a
+// bond with an IRK while advertising or scanning is on (BLE_HS_EBUSY: the
+// controller's resolving list can't change then) — it returns without
+// touching anything. That made UNPAIR a no-op whenever a stranger's refusals
+// had advertising running or a sensor hunt was scanning: the phone's bond
+// survived and it reconnected straight away (2026-10-10). So both stop first,
+// every delete is checked, and an unpair that didn't take stays pending and
+// is retried — the panel already reads "not paired" while it is.
+void serviceUnpair() {
+    if (!unpairPending) return;
+    static uint8_t tries = 0;
+    ble_sensors::holdScan(true);
+    NimBLEDevice::stopAdvertising();
+    int total = NimBLEDevice::getNumBonds();
+    int deleted = 0, failed = 0, lastRc = 0;
+    for (int i = total - 1; i >= 0; --i) {   // from the end: deletion shifts
+        NimBLEAddress a = NimBLEDevice::getBondedAddress(i);
+        if (isSensorAddr(a)) continue;
+        // ble_gap_unpair also terminates a live link to that peer.
+        int rc = ble_gap_unpair(a.getBase());
+        if (rc == 0) ++deleted;
+        else { ++failed; lastRc = rc; }
+    }
+    if (countPhoneBonds() > 0) {
+        if (++tries < 20) {
+            if (tries == 1)
+                diag::log("ble: unpair: %d phone bond(s) not deleted yet (rc=%d) "
+                          "— retrying", failed, lastRc);
+            return;   // still pending; advertising and scanning stay off
+        }
+        diag::log("ble: unpair FAILED — %d phone bond(s) left (rc=%d); "
+                  "try again from Paired Devices > Phone", countPhoneBonds(), lastRc);
+    }
+    tries = 0;
+    ble_sensors::holdScan(false);
+    settings::clearPhone();
+    phoneNameCache[0] = 0;
+    if (linkUp) NimBLEDevice::getServer()->disconnect(linkHandle);
+    recountPhoneBonds();
+    advDirty = true;
+    unpairPending = false;
+    if (phoneBonds.load() == 0)
+        diag::log("ble: unpaired from the panel — %d phone bond(s) deleted, "
+                  "pairing open to the next phone", deleted);
+    // With a link up, onDisconnect re-advertises; with none, do it now.
+    if (!linkUp) applyAdvertising();
+}
 
 // Best-effort paced notify. Returns false if notify() never succeeded
 // (the packet was NOT delivered). Never aborts the transfer.
@@ -625,26 +957,15 @@ void sendRideList() {
         notifyByte(0x1F);
         return;
     }
-    sdLock();
-    File dir = SD.open(RIDE_DIR);
-    if (!dir) { sdUnlock(); notifyByte(0x03); return; }
-    for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
-        if (!f.isDirectory()) {
-            const char* base = strrchr(f.name(), '/');
-            base = base ? base + 1 : f.name();
-            uint8_t pkt[64];
-            pkt[0] = 0x01;
-            uint32_t sz = f.size();
-            memcpy(pkt + 1, &sz, 4);
-            size_t nl = strlen(base);
-            if (nl > sizeof(pkt) - 5) nl = sizeof(pkt) - 5;
-            memcpy(pkt + 5, base, nl);
-            sendChunk(ridesChr, pkt, 5 + nl);
-        }
-        f.close();
-    }
-    dir.close();
-    sdUnlock();
+    ble_shared::listDir(ble_shared::Dir::Rides, [](const char* base, uint32_t sz, void*) {
+        uint8_t pkt[64];
+        pkt[0] = 0x01;
+        memcpy(pkt + 1, &sz, 4);
+        size_t nl = strlen(base);
+        if (nl > sizeof(pkt) - 5) nl = sizeof(pkt) - 5;
+        memcpy(pkt + 5, base, nl);
+        sendChunk(ridesChr, pkt, 5 + nl);
+    }, nullptr);
     notifyByte(0x03);
 }
 
@@ -757,28 +1078,15 @@ void sendLogList() {
         return;
     }
     diag::flushToSD();                 // so today's file exists + is current
-    sdLock();
-    File dir = SD.open("/logs");
-    if (!dir) { sdUnlock(); notifyByte(0x31); return; }
-    for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
-        if (!f.isDirectory()) {
-            const char* base = strrchr(f.name(), '/');
-            base = base ? base + 1 : f.name();
-            if (strstr(base, ".log")) {
-                uint8_t pkt[64];
-                pkt[0] = 0x30;
-                uint32_t sz = f.size();
-                memcpy(pkt + 1, &sz, 4);
-                size_t nl = strlen(base);
-                if (nl > sizeof(pkt) - 5) nl = sizeof(pkt) - 5;
-                memcpy(pkt + 5, base, nl);
-                sendChunk(ridesChr, pkt, 5 + nl);
-            }
-        }
-        f.close();
-    }
-    dir.close();
-    sdUnlock();
+    ble_shared::listDir(ble_shared::Dir::Logs, [](const char* base, uint32_t sz, void*) {
+        uint8_t pkt[64];
+        pkt[0] = 0x30;
+        memcpy(pkt + 1, &sz, 4);
+        size_t nl = strlen(base);
+        if (nl > sizeof(pkt) - 5) nl = sizeof(pkt) - 5;
+        memcpy(pkt + 5, base, nl);
+        sendChunk(ridesChr, pkt, 5 + nl);
+    }, nullptr);
     notifyByte(0x31);
 }
 
@@ -797,48 +1105,29 @@ void sendLogFile(const char* name) {
 
 void deleteRide(const char* name) {
     if (ride_recorder::isRecording()) { notifyByte(0x1F); return; }
-    char path[80];
-    snprintf(path, sizeof(path), RIDE_DIR "/%s", name);
-    sdLock();
-    SD.remove(path);
-    sdUnlock();
+    ble_shared::deleteRide(name);
     notifyByte(0x13);
-    Serial.printf("[srv] deleted ride %s\n", name);
 }
 
 void sendRouteList() {
     if (!ride_recorder::sdMounted()) { notifyByte(0x21); return; }
-    sdLock();
-    File dir = SD.open("/routes");
-    if (!dir) { sdUnlock(); notifyByte(0x21); return; }
-    for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
-        if (!f.isDirectory()) {
-            const char* base = strrchr(f.name(), '/');
-            base = base ? base + 1 : f.name();
-            uint8_t pkt[64];
-            pkt[0] = 0x20;
-            size_t nl = strlen(base);
-            if (nl > sizeof(pkt) - 1) nl = sizeof(pkt) - 1;
-            memcpy(pkt + 1, base, nl);
-            sendChunk(routeChr, pkt, 1 + nl);
-        }
-        f.close();
-    }
-    dir.close();
-    sdUnlock();
-    notifyByte2(0x21);
+    const bool opened = ble_shared::listDir(ble_shared::Dir::Routes,
+                                            [](const char* base, uint32_t, void*) {
+        uint8_t pkt[64];
+        pkt[0] = 0x20;
+        size_t nl = strlen(base);
+        if (nl > sizeof(pkt) - 1) nl = sizeof(pkt) - 1;
+        memcpy(pkt + 1, base, nl);
+        sendChunk(routeChr, pkt, 1 + nl);
+    }, nullptr);
+    // (A missing /routes has always answered on the rides characteristic.)
+    if (!opened) notifyByte(0x21);
+    else notifyByte2(0x21);
 }
 
 void deleteRoute(const char* name) {
-    char path[80];
-    snprintf(path, sizeof(path), "/routes/%s", name);
-    sdLock();
-    SD.remove(path);
-    sdUnlock();
-    // If the deleted route is the one currently loaded, drop it too.
-    if (strcmp(routes::activeName(), name) == 0) routes::clearRoute();
+    ble_shared::deleteRoute(name);
     notifyByte2(0x22);
-    Serial.printf("[srv] deleted route %s\n", name);
 }
 
 // Runs before queued work and from paced download sends, so a long stream
@@ -945,26 +1234,16 @@ void sendWorkoutList() {
     uint8_t b = 0xB0;
     workoutChr->setValue(&b, 1);
     workoutChr->notify();
-    sdLock();
-    File dir = SD.open("/workouts");
-    if (dir) {
-        for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
-            if (f.isDirectory()) continue;
-            const char* base = strrchr(f.name(), '/');
-            base = base ? base + 1 : f.name();
-            if (base[0] == '.') continue;   // macOS AppleDouble noise
-            uint8_t buf[64];
-            buf[0] = 0xB1;
-            size_t n = strlen(base);
-            if (n > sizeof(buf) - 1) n = sizeof(buf) - 1;
-            memcpy(buf + 1, base, n);
-            workoutChr->setValue(buf, n + 1);
-            workoutChr->notify();
-            vTaskDelay(pdMS_TO_TICKS(15));   // pace notifies, same as rides
-        }
-        dir.close();
-    }
-    sdUnlock();
+    ble_shared::listDir(ble_shared::Dir::Workouts, [](const char* base, uint32_t, void*) {
+        uint8_t buf[64];
+        buf[0] = 0xB1;
+        size_t n = strlen(base);
+        if (n > sizeof(buf) - 1) n = sizeof(buf) - 1;
+        memcpy(buf + 1, base, n);
+        workoutChr->setValue(buf, n + 1);
+        workoutChr->notify();
+        vTaskDelay(pdMS_TO_TICKS(15));   // pace notifies, same as rides
+    }, nullptr);
     b = 0xB2;
     workoutChr->setValue(&b, 1);
     workoutChr->notify();
@@ -1005,75 +1284,258 @@ void saveUploadedWorkout() {
         workoutAck(false, "empty upload");
         return;
     }
-    char path[96];
-    snprintf(path, sizeof(path), "/workouts/%s", workoutReqName);
-    sdLock();
-    if (!SD.exists("/workouts")) SD.mkdir("/workouts");
-    File f = SD.open(path, FILE_WRITE);
-    bool ok = false;
-    if (f) {
-        ok = f.write((const uint8_t*)workoutUpBuf, workoutUpLen) == workoutUpLen;
-        f.close();
-    }
-    sdUnlock();
-    if (!ok) {
+    const char* reason = "";
+    const ble_shared::WorkoutSave r =
+        ble_shared::saveWorkout(workoutReqName, workoutUpBuf, workoutUpLen, &reason);
+    if (r == ble_shared::WorkoutSave::IoError) {
         workoutAck(false, "SD write failed");
         return;
     }
-    diag::log("workout: received %s (%u bytes) from the app", workoutReqName,
-              (unsigned)workoutUpLen);
-    const char* reason = "";
-    if (workout_service::load(workoutReqName, &reason))
-        workoutAck(true, workoutReqName);
-    else
-        workoutAck(false, reason);
+    if (r == ble_shared::WorkoutSave::Ok) workoutAck(true, workoutReqName);
+    else workoutAck(false, reason);
     workoutStatusDirty = true;
+}
+
+// ---------------------------------------------------------------------------
+// What the app's Ride tab shows live. The phone link (link.cpp) streams it as
+// LiveFrames; this file only keeps the hand-off from the UI task, and the
+// stopwatch buttons going the other way. (The unreleased LIVE byte protocol
+// that used to live on b1c51001/b1c51002 is gone: those UUIDs are the link.)
+
+// Service Changed, queued once per boot by the first admitted link.
+volatile bool gattChangedDue = false;
+uint32_t gattChangedDueMs = 0;              // BLE task's view, for the log lines
+
+// What only the UI task knows (the stopwatch, the page on screen), handed
+// over by publishLiveView() under a spinlock: the UI task never waits on BLE.
+portMUX_TYPE liveViewMux = portMUX_INITIALIZER_UNLOCKED;
+LiveView liveView;
+std::atomic<uint8_t> liveViewChanges{0};   // ble_shared::LIVE_CHANGED_* bits
+
+// Stopwatch commands from the app, a few deep so two quick taps (START then
+// LAP) both land. Written by the link task, drained by the UI task
+// (takeStopwatchCommand) — the spinlock is the whole hand-off; neither side
+// touches the other's state.
+portMUX_TYPE liveSwMux = portMUX_INITIALIZER_UNLOCKED;
+constexpr uint8_t LIVE_SW_QUEUE = 4;
+uint8_t liveSwQueue[LIVE_SW_QUEUE];
+uint8_t liveSwHead = 0, liveSwCount = 0;
+
+void liveSwClear() {
+    portENTER_CRITICAL(&liveSwMux);
+    liveSwCount = 0;   // a gone phone's taps don't run later
+    portEXIT_CRITICAL(&liveSwMux);
+}
+
+void liveSwPush(uint8_t op) {
+    portENTER_CRITICAL(&liveSwMux);
+    if (liveSwCount < LIVE_SW_QUEUE) {   // full: a burst past 4 is dropped
+        liveSwQueue[(liveSwHead + liveSwCount) % LIVE_SW_QUEUE] = op;
+        ++liveSwCount;
+    }
+    portEXIT_CRITICAL(&liveSwMux);
+}
+
+// BLE task, every pass. iOS caches a bonded device's GATT table; this tells a
+// phone paired before the link existed to look again.
+void serviceGattChanged() {
+    if (gattChangedDue && phoneConnected && (int32_t)(millis() - gattChangedDueMs) >= 0) {
+        gattChangedDue = false;
+        ble_svc_gatt_changed(0x0001, 0xFFFF);
+        diag::log("ble: service changed indicated (phone rediscovers)");
+    }
 }
 
 class ServerCb : public NimBLEServerCallbacks {
     uint32_t onPassKeyDisplay() override {
         // Fresh code per pairing; the panel shows it, the phone asks for it.
         uint32_t code = esp_random() % 1000000;
+        // Fixed pairing: paired, nothing gets this far any more — a stranger
+        // is dropped in onConnect and a known identity's pairing request is
+        // refused by ble_pair_guard. Kept as the last line: never show a code
+        // while paired, drop the link instead.
+        if (phoneBonds.load() > 0) {
+            kickLink(linkHandle, "pairing request from a second phone");
+            return code;   // the link is going; nothing will show this
+        }
         pairCode = code;
         pairCodeAtMs = millis();
         diag::log("ble: pairing code %06lu shown", (unsigned long)code);
         return code;
     }
     void onConnect(NimBLEServer* srv, NimBLEConnInfo& info) override {
+        // The device has ONE phone slot (linkHandle and the state around it),
+        // but the host allows several links and advertising can be back on
+        // while a phone is connected. A second central must never overwrite
+        // the slot — a stranger connecting three times a second did exactly
+        // that, and each refusal's disconnect then reset the paired phone's
+        // state (2026-10-10). The paired phone itself connecting again means
+        // its old link is dead from its side: the new link takes the slot.
+        bool known = NimBLEDevice::isBonded(info.getIdAddress()) ||
+                     NimBLEDevice::isBonded(info.getAddress());
+        if (linkUp && info.getConnHandle() != linkHandle) {
+            if (!(known && phoneBonds.load() > 0)) {
+                diag::log("ble: extra link from %s while the phone slot is busy "
+                          "— refused", info.getIdAddress().toString().c_str());
+                kickLink(info.getConnHandle(), "phone slot busy", false);
+                return;
+            }
+            diag::log("ble: the paired phone reconnected over a stale link — "
+                      "dropping the old one");
+            uint16_t old = linkHandle;
+            linkHandle = info.getConnHandle();   // old link's disconnect is ignored
+            ams::onDisconnect(old);
+            srv->disconnect(old);
+        }
         negotiatedMTU = info.getMTU();
-        phoneConnected = true;
+        linkUp = true;
+        linkHandle = info.getConnHandle();
+        linkAdmitted = false;
+        linkRefused = false;
+        // getIdAddress() is the bonded identity when NimBLE resolved the
+        // phone's private address against a stored IRK — the same resolution
+        // AMS reconnects have always relied on.
+        linkPeerKnown = known;
         connAtMs = millis();
-        ++phoneConnectionEpoch;
         connEncrypted = false;
-        diag::log("phone connected: MTU=%u interval=%.1fms", info.getMTU(),
-                  info.getConnInterval() * 1.25f);
-        // Initial discovery/sync starts fast; idle policy no longer needs a
-        // GPS fix. The central chooses the actual connection parameters.
-        noteBulk();
-        requestPhoneInterval(info.getConnHandle(), false, "connect");
+        static uint32_t lastUpLogMs = 0;
+        if (linkPeerKnown || phoneBonds.load() == 0 || lastUpLogMs == 0 ||
+            millis() - lastUpLogMs > 30000) {
+            lastUpLogMs = millis();
+            diag::log("phone link up: %s (id %s) MTU=%u interval=%.1fms paired=%d known_peer=%d",
+                      info.getAddress().toString().c_str(),
+                      info.getIdAddress().toString().c_str(),
+                      info.getMTU(), info.getConnInterval() * 1.25f,
+                      phoneBonds.load() > 0, (int)linkPeerKnown);
+        }
+        // Paired, and this isn't the paired phone: gone now, before the
+        // security request below — that request is what makes a phone without
+        // our keys start pairing and put a passkey dialog up. No interval
+        // request, no bulk window either: nothing on this link is a phone yet.
+        if (phoneBonds.load() > 0 && !linkPeerKnown) {
+            kickLink(info.getConnHandle(), "not the paired phone");
+            return;
+        }
+        // A pairing request from the bonded identity is a phone that forgot
+        // us: refused in refuseRepeatPairing, before the host answers it.
+        int rc = ble_pair_guard_install(info.getConnHandle());
+        if (rc != 0) diag::log("ble: pairing guard not installed (rc=%d)", rc);
         // Start the AMS handshake (encrypt -> discover the phone's own media
-        // service). Runs in the server task, not here.
+        // service). Runs in the server task, not here. Its security request is
+        // also what makes a bonded phone encrypt, and so be admitted, even
+        // when no app is open to read anything — and, unpaired, what starts
+        // the pairing that puts the code on the panel.
         ams::onConnect(info.getConnHandle());
     }
+    // The link proved it holds our bond: it is THE phone. Only now does it
+    // get treated as one — the fast interval for the app's initial sync,
+    // pushes, the status bar icon.
+    void admit(NimBLEConnInfo& info, bool newPairing) {
+        // A key refresh on an admitted link raises another authentication-
+        // complete event; the link (and its phone-link session) carries on.
+        if (linkAdmitted && phoneConnected) return;
+        linkAdmitted = true;
+        phoneConnected = true;
+        ++phoneConnectionEpoch;
+        phone_link::onAdmitted();   // a fresh link session (no Hello yet)
+        noteBulk();
+        requestPhoneInterval(info.getConnHandle(), false, "admitted");
+        settings::setPhoneId(info.getIdAddress().toString().c_str());
+        if (newPairing) {   // a new owner: the old name is not theirs
+            phoneNameCache[0] = 0;
+            settings::setPhoneName("");
+        }
+        recountPhoneBonds();
+        if (newPairing)
+            diag::log("ble: paired with phone %s — only this phone can connect "
+                      "now (unpair: Paired Devices > Phone)",
+                      info.getIdAddress().toString().c_str());
+        diag::log("phone connected: admitted (%s)", newPairing ? "new pairing" : "bonded");
+    }
+    // Drop a link that finished security without earning admission. A bond
+    // this link just created is undone; the paired phone's bond never is.
+    void reject(NimBLEConnInfo& info, const char* why) {
+        pairCode = 0;
+        if (!linkPeerKnown && info.isBonded()) {
+            NimBLEDevice::deleteBond(info.getIdAddress());
+            recountPhoneBonds();
+        }
+        if (phoneBonds.load() > 0) {
+            kickLink(info.getConnHandle(), why);
+        } else {
+            diag::log("ble: dropping link (%s) — pair again with the code on "
+                      "the panel", why);
+            NimBLEDevice::getServer()->disconnect(info.getConnHandle(),
+                                                  BLE_ERR_AUTH_FAIL);
+        }
+    }
     void onAuthenticationComplete(NimBLEConnInfo& info) override {
-        diag::log("ble: link %s (bonded=%d)",
+        diag::log("ble: link %s (bonded=%d authenticated=%d key=%u)",
                   info.isEncrypted() ? "encrypted" : "NOT encrypted",
-                  info.isBonded());
-        // A failed authentication against a peer we hold keys for means the
-        // bond is stale (the phone forgot us, or keys diverged). Keeping it
-        // guarantees every future connect fails the same way — iOS reconnects,
-        // encryption dies, iOS drops the link, forever. Drop our half so the
-        // next connect pairs fresh instead.
-        if (!info.isEncrypted() && NimBLEDevice::isBonded(info.getAddress())) {
-            NimBLEDevice::deleteBond(info.getAddress());
-            diag::log("ble: stale bond dropped — next connect re-pairs");
+                  info.isBonded(), info.isAuthenticated(), info.getSecKeySize());
+        if (info.getConnHandle() != linkHandle) return;
+        if (!info.isEncrypted()) {
+            // Paired: the bonded identity failed to encrypt — stale or
+            // mismatched keys, or not the phone at all. Its bond stays (see
+            // "Fixed pairing"); the link goes.
+            if (phoneBonds.load() > 0) {
+                pairCode = 0;
+                kickLink(info.getConnHandle(), "encryption failed — keys don't "
+                         "match the paired phone");
+                return;
+            }
+            // Unpaired: a cancelled or mistyped passkey. Keep the link — the
+            // rider may try again from the phone, and the 90 s unproven-link
+            // timeout in task() reclaims it otherwise.
+            pairCode = 0;
+            ams::onSecured(info.getConnHandle(), false);
+            return;
         }
-        if (info.isEncrypted()) {
-            connEncrypted = true;
-            quickUnencDrops = 0;   // a healthy pairing ends the streak
+        const bool wasPaired = phoneBonds.load() > 0;
+        if (!info.isBonded()) {
+            // Encrypted but nothing stored (the phone declined bonding):
+            // there is nothing to recognise it by next time, so it can't
+            // own the device.
+            reject(info, "encrypted without bonding");
+            return;
         }
-        pairCode = 0;   // done either way — drop the code sheet
-        ams::onSecured(info.getConnHandle(), info.isEncrypted());
+        if (!info.isAuthenticated() || info.getSecKeySize() < 16) {
+            // Just Works (a peer with no keyboard), or a short key: nobody
+            // checked a code, so this could be any phone in radio range.
+            reject(info, "pairing was not authenticated with the passkey");
+            return;
+        }
+        // A key refresh on an admitted link raises authentication-complete
+        // again. The phone that just paired over this link counts as paired
+        // now (its bond is the one phoneBonds counts) but still has
+        // linkPeerKnown false: the link already proved itself, so it is not
+        // a second phone (admit() then leaves the session alone).
+        const bool refresh = linkAdmitted && phoneConnected;
+        if (wasPaired && !linkPeerKnown && !refresh) {
+            // A new bond made while paired — nothing above should let one
+            // through, but if it happens, undo it.
+            reject(info, "new bond while paired");
+            return;
+        }
+        connEncrypted = true;
+        quickUnencDrops = 0;   // a healthy pairing ends the streak
+        pairCode = 0;          // done — drop the code sheet
+        admit(info, !linkPeerKnown);
+        ams::onSecured(info.getConnHandle(), true);
+        // iOS caches a bonded device's GATT table and reuses it until told
+        // otherwise, so services a firmware update added (the live stream)
+        // stayed invisible to a phone paired before it. Once per boot — every
+        // update ends in one — tell the phone the whole table may have
+        // changed; it rediscovers (cheap) and finds what's there now.
+        // Sent from the BLE task a moment later, not here: this callback runs
+        // before NimBLE restores the bonded phone's subscriptions for the
+        // link, so an indication from here found nobody subscribed.
+        static bool gattChangedQueued = false;
+        if (!gattChangedQueued) {
+            gattChangedQueued = true;
+            gattChangedDueMs = millis() + 2000;
+            gattChangedDue = true;
+        }
     }
     void onConnParamsUpdate(NimBLEConnInfo& info) override {
         diag::log("ble interval negotiated: handle=%u interval=%.1fms latency=%u timeout=%ums",
@@ -1085,7 +1547,19 @@ class ServerCb : public NimBLEServerCallbacks {
         negotiatedMTU = mtu;
     }
     void onDisconnect(NimBLEServer*, NimBLEConnInfo& info, int reason) override {
-        diag::log("phone disconnected (reason %d)", reason);
+        // Not the phone slot's link (a refused extra, or the stale link a
+        // reconnecting phone replaced): nothing of the phone's to reset, and
+        // no advertising while the phone is connected.
+        if (info.getConnHandle() != linkHandle) {
+            if (!linkUp && !unpairPending) {
+                if (advDirty) applyAdvertising();
+                else NimBLEDevice::startAdvertising();
+            }
+            return;
+        }
+        // A refused stranger reconnects every few hundred ms; its drops are
+        // already counted in kickLink's rate-limited line.
+        if (!linkRefused) diag::log("phone disconnected (reason %d)", reason);
         // A supervision timeout (520) while the CPU was allowed to sleep on the
         // relaxed link is the experiment's failure signature — count it, and
         // pull the plug after three. Other reasons (531 = the app closed the
@@ -1096,8 +1570,9 @@ class ServerCb : public NimBLEServerCallbacks {
 #endif
         uint32_t slept, rejected; uint64_t sleepUs;
         power_mgmt::sleepStats(slept, rejected, sleepUs);
-        diag::log("ble disconnect: interval_long=%d sleep_allowed=%d successful_sleep_calls=%lu",
-                  linkIntervalLong, relaxedSleepOk, (unsigned long)slept);
+        if (!linkRefused)
+            diag::log("ble disconnect: interval_long=%d sleep_allowed=%d successful_sleep_calls=%lu",
+                      linkIntervalLong, relaxedSleepOk, (unsigned long)slept);
         if (reason == 520 && sleepEligibleInterval && relaxedSleepOk) {
             if (++relaxedDropCount >= 3) {
                 relaxedSleepOk = false;
@@ -1105,9 +1580,21 @@ class ServerCb : public NimBLEServerCallbacks {
                           "(3 supervision timeouts while connected sleep allowed)");
             }
         }
+        const bool refused = linkRefused;
         linkIntervalLong = false;
         phoneConnected = false;
-        if (!connEncrypted && millis() - connAtMs < 15000) {
+        linkUp = false;
+        linkAdmitted = false;
+        linkPeerKnown = false;
+        linkRefused = false;
+        linkHandle = 0xFFFF;
+        pairCode = 0;             // a refused or abandoned pairing's sheet goes too
+        mediaTrackFeed = false;   // the next app must ask again
+        liveSwClear();
+        phone_link::onDisconnected();   // link state is per connection
+        if (refused) {
+            // Refused while paired: expected, and already logged.
+        } else if (!connEncrypted && millis() - connAtMs < 15000) {
             if (++quickUnencDrops == 3)
                 diag::log("ble: 3 quick unencrypted drops — the phone likely "
                           "holds stale pairing keys. Fix: iPhone Settings > "
@@ -1126,8 +1613,11 @@ class ServerCb : public NimBLEServerCallbacks {
             ble_sensors::setScanAlways(false);
         }
         // Advertising stops once a central connects; restart it so the phone
-        // can find and reconnect to the device after disconnecting.
-        NimBLEDevice::startAdvertising();
+        // can find and reconnect to the device after disconnecting — with a
+        // fresh advertisement if the pairing state changed on this link.
+        if (unpairPending) return;   // serviceUnpair re-advertises when done
+        if (advDirty) applyAdvertising();
+        else NimBLEDevice::startAdvertising();
     }
 };
 
@@ -1159,6 +1649,9 @@ char otaMd5[33] = "";
 volatile bool otaCommitPending = false;    // task should flash the buffer
 uint32_t otaStartMs = 0, otaCommitStartMs = 0;
 volatile uint32_t otaLastDataMs = 0;       // for the stalled-download timeout
+// The phone link's firmware upload, for the popup (ble_shared::setLinkUpdate).
+volatile int linkUpdPhase = 0;
+volatile uint32_t linkUpdGot = 0, linkUpdTotal = 0;
 
 void otaFreeBuf() {
     if (otaBuf) { heap_caps_free(otaBuf); otaBuf = nullptr; }
@@ -1262,16 +1755,47 @@ class OtaCb : public NimBLECharacteristicCallbacks {
 //           [0x06][u32 size][h3id…]   begin one H3 tile (-> /maps/tiles)
 //           [0x02]<bytes>  data        [0x03] end     [0x04] abort
 //           [0x05]  list whole-map coverage    [0x07]  list H3 tile ids
+//           [0x08]  list H3 ids that have a cycling-POI file (<id>.poi)
+//           [0x09]  get map layers   [0x0A][u16 mask]  set map layers
+//   map-layers reply: [0xE0][u16 mask LE] — to 0x09, to 0x0A (the mask now in
+//   force), and unasked after an edit on the device. Bits: MAP_LAYER_* in
+//   map_view.h (0 bike routes, 1 cycleways & lanes, 2 water, 3 toilets,
+//   4 repair, 5 bike shops, 6 street names). Firmware without layers never answers, which is
+//   how the app knows to hide its switches. Kept OUT of the settings payload
+//   on purpose: this is self-describing and needs no payload version.
 //   device notifies: [0xB0] ready, [0xB1] saved, [0xB4][u32 received], [0xBF][err]
 //   tile-list reply: [0xD0] begin, [0xD1]<h3id chars> per tile, [0xD2] end
+//   poi-list reply:  [0xD3] begin, [0xD4]<h3id chars> per tile, [0xD5] end
+//   A .poi travels as a tile ([0x06], same id): saveTile tells it apart by its
+//   'EPOI' magic. Firmware without POI support never answers 0x08, which is how
+//   the app knows not to send it .poi files.
+//   Tile versions (docs/prebuilt-tiles.md#versions, tile_versions.h): the
+//   device keeps the version record each tile and .poi was sent with, so every
+//   phone can tell a current hex from an update — not only the one that sent it.
+//     [0x07][0x01] / [0x08][0x01]  list, with versions. Answered with a flagged
+//       begin, [0xD0][0x01] / [0xD3][0x01], and entries "<h3id>" or
+//       "<h3id>=<record>" in the same comma-separated 0xD1 / 0xD4 packets.
+//       Older firmware ignores the flag byte and answers the plain 1-byte
+//       begin, which is how the app knows it keeps no versions.
+//     [0x06][u32 size][h3id][0x00][record]  begin a tile with its version.
+//       The app sends the record only to firmware that answered a flagged
+//       begin (older firmware would stop at the NUL anyway).
 NimBLECharacteristic* mapChr = nullptr;
 uint8_t* mapBuf = nullptr;
 volatile uint32_t mapBufLen = 0, mapBufCap = 0;
 char mapName[52] = "";
+char mapVersion[tile_versions::VER_MAX] = "";   // staged tile's record, "" = none
 volatile bool mapCommitPending = false;
 volatile bool mapIsTile = false;         // staged buffer is an H3 tile, not a whole map
 volatile bool mapListReq = false;
 volatile bool tileListReq = false;
+volatile bool poiListReq = false;
+volatile bool tileListVersions = false;  // the pending list asked for versions
+volatile bool poiListVersions = false;
+volatile bool mapLayersNotify = false;   // send [0xE0][mask] from the server task
+// A device-side layer edit: pushed on the link when this connection said
+// Hello, else as the [0xE0] notify above.
+volatile bool mapLayersPushDue = false;
 uint32_t mapStartMs = 0, mapLastProgress = 0;
 
 void mapNotify(const uint8_t* d, size_t n) {
@@ -1310,9 +1834,21 @@ class MapCb : public NimBLECharacteristicCallbacks {
             mapBufLen = 0;
             mapLastProgress = 0;
             mapIsTile = (p[0] == 0x06);
-            size_t nl = n - 5 < sizeof(mapName) - 1 ? n - 5 : sizeof(mapName) - 1;
+            // [name][0x00][version record] — the record only from apps that
+            // saw this firmware list versions.
+            const uint8_t* nul = (const uint8_t*)memchr(p + 5, 0, n - 5);
+            size_t nameLen = nul ? (size_t)(nul - (p + 5)) : n - 5;
+            size_t nl = nameLen < sizeof(mapName) - 1 ? nameLen : sizeof(mapName) - 1;
             memcpy(mapName, p + 5, nl);
             mapName[nl] = 0;
+            mapVersion[0] = 0;
+            if (nul && mapIsTile) {
+                size_t vl = n - 5 - nameLen - 1;
+                if (vl < sizeof(mapVersion)) {   // longer: not a record we know
+                    memcpy(mapVersion, nul + 1, vl);
+                    mapVersion[vl] = 0;
+                }
+            }
             if (!mapName[0])
                 snprintf(mapName, sizeof(mapName), mapIsTile ? "tile" : "map.ebm");
             receiving = true;
@@ -1350,7 +1886,21 @@ class MapCb : public NimBLECharacteristicCallbacks {
             mapListReq = true;
             break;
         case 0x07:                                // list H3 tile ids on SD
+            tileListVersions = n >= 2 && (p[1] & 0x01);
             tileListReq = true;
+            break;
+        case 0x08:                                // list H3 ids with a .poi
+            poiListVersions = n >= 2 && (p[1] & 0x01);
+            poiListReq = true;
+            break;
+        case 0x09:                                // get map layers
+            mapLayersNotify = true;
+            break;
+        case 0x0A:                                // set map layers
+            if (n >= 3) {
+                settings::setMapLayers((uint16_t)(p[1] | (p[2] << 8)));
+                mapLayersNotify = true;           // echo what is now in force
+            }
             break;
         }
     }
@@ -1909,7 +2459,8 @@ void sendMapList() {
 void mapCommit() {
     bool tile = mapIsTile;
     bool ok = mapBuf && mapBufLen > 0 &&
-              (tile ? map_store::saveTile(mapName, mapBuf, mapBufLen)
+              (tile ? map_store::saveTile(mapName, mapBuf, mapBufLen,
+                                          mapVersion[0] ? mapVersion : nullptr)
                     : map_store::saveAndActivate(mapName, mapBuf, mapBufLen));
     uint32_t dt = millis() - mapStartMs;
     diag::log("%s commit %s: %u bytes in %.1fs", tile ? "tile" : "map",
@@ -1925,24 +2476,27 @@ void mapCommit() {
 // id, so there is no index to read) and runs in the server task to stay off
 // the BLE host thread. The phone asks on every Maps-screen open, so the timing
 // is logged: this is the request path most likely to grow past the watchdog.
-void sendTileList() {
-    // PSRAM, and sized to the whole index. At 512 in .bss this was both 12 KB of
-    // the internal RAM the display and BLE controller are short of, AND a silent
-    // truncation: a rider past 512 tiles kept being offered tiles the device
-    // already had, because the list the app dedups against stopped there.
-    constexpr int TILE_LIST_MAX = 4096;
-    static char (*ids)[24] = nullptr;
-    if (!ids) {
-        ids = (char(*)[24])heap_caps_malloc((size_t)TILE_LIST_MAX * 24,
-                                            MALLOC_CAP_SPIRAM);
-        if (!ids) { diag::log("tile list: no PSRAM for %d ids", TILE_LIST_MAX); return; }
-    }
+// poi=true: the same walk and framing for <id>.poi files, answered as
+// 0xD3/0xD4/0xD5 (0x08). versions=true (asked as [0x07|0x08][0x01]): the begin
+// carries a 0x01 flag byte and each id the record it was saved with, as
+// "<id>=<record>" — or the bare id where the device has none (saved before
+// this firmware, by an app that sends none, or changed over USB since).
+void sendTileList(bool poi = false, bool versions = false) {
+    // Out of PSRAM for the records: ids without them rather than no list at
+    // all. Still the flagged begin, so the app goes on sending records for the
+    // device to keep.
+    const bool flagged = versions;
     uint32_t t0 = millis();
-    int n = map_store::listTileIds(ids, TILE_LIST_MAX);
+    ble_shared::TileListing tl;
+    if (!ble_shared::lockTileList(poi, versions, tl)) return;
+    const char (*ids)[24] = tl.ids;
+    const char (*vers)[24] = tl.vers;
+    const int n = tl.n;
+    versions = vers != nullptr;
     uint32_t walkMs = millis() - t0;
 
-    uint8_t begin = 0xD0;
-    sendChunk(mapChr, &begin, 1);
+    uint8_t begin[2] = {(uint8_t)(poi ? 0xD3 : 0xD0), 0x01};
+    sendChunk(mapChr, begin, flagged ? 2 : 1);
 
     // Pack comma-separated ids into MTU-sized 0xD1 packets so a big list is a
     // handful of reliable notifications, not one per tile (that was slow).
@@ -1951,23 +2505,28 @@ void sendTileList() {
     if (cap > 240) cap = 240;
     uint8_t pkt[244];
     int len = 1;
-    pkt[0] = 0xD1;
+    pkt[0] = poi ? 0xD4 : 0xD1;
     for (int i = 0; i < n; ++i) {
-        int idl = (int)strlen(ids[i]);
-        if (idl > 22) idl = 22;
-        if (len > 1 && len + 1 + idl > cap) {   // flush the full packet
+        char entry[24 + tile_versions::VER_MAX];
+        int el = (versions && vers[i][0])
+                     ? snprintf(entry, sizeof(entry), "%.22s=%s", ids[i], vers[i])
+                     : snprintf(entry, sizeof(entry), "%.22s", ids[i]);
+        if (el >= (int)sizeof(entry)) el = (int)sizeof(entry) - 1;
+        if (len > 1 && len + 1 + el > cap) {    // flush the full packet
             sendChunk(mapChr, pkt, len);
             len = 1;
         }
         if (len > 1) pkt[len++] = ',';
-        memcpy(pkt + len, ids[i], idl);
-        len += idl;
+        memcpy(pkt + len, entry, el);
+        len += el;
     }
     if (len > 1) sendChunk(mapChr, pkt, len);
 
-    uint8_t end = 0xD2;
+    uint8_t end = poi ? 0xD5 : 0xD2;
     sendChunk(mapChr, &end, 1);
-    diag::log("tile list: %d ids sent (walk %ums, total %ums)", n, walkMs, millis() - t0);
+    ble_shared::unlockTileList();
+    diag::log("%s list: %d ids sent%s (walk %ums, total %ums)", poi ? "poi" : "tile",
+              n, versions ? " with versions" : "", walkMs, millis() - t0);
 }
 
 // Write the PSRAM-staged firmware to the SD card as /firmware.bin, then reboot
@@ -1979,36 +2538,13 @@ void sendTileList() {
 void otaCommit() {
     uint32_t t0 = millis();
     otaPhase = 2;                        // "installing" popup while we write SD
-    bool ok = false;
-    if (otaBuf && otaBufLen > 0) {
-        sdLock();
-        SD.remove("/firmware.bin");
-        File f = SD.open("/firmware.bin", FILE_WRITE);
-        if (f) {
-            size_t wrote = 0;
-            while (wrote < otaBufLen) {
-                size_t chunk = otaBufLen - wrote < 8192 ? otaBufLen - wrote : 8192;
-                size_t w = f.write(otaBuf + wrote, chunk);
-                if (w != chunk) break;
-                wrote += w;
-                // Same reason as the tile writes in map_store: a firmware image
-                // is ~2 MB of uninterrupted SD work on this task, and the task
-                // watchdog does not care that it is making progress.
-                if ((wrote & 0x3FFF) == 0) vTaskDelay(1);
-            }
-            f.close();
-            ok = (wrote == otaBufLen);
-            if (!ok) SD.remove("/firmware.bin");
-        }
-        sdUnlock();
-    }
+    bool ok = otaBuf && otaBufLen > 0 && ble_shared::saveFirmwareImage(otaBuf, otaBufLen);
     otaFreeBuf();
     if (ok) {
         otaNotify1(0xA1);                // app: received + saved, device installing
         diag::log("ota saved to SD in %.1fs — rebooting to flash from SD",
                   (millis() - t0) / 1000.0f);
-        diag::flushToSD();
-        otaRebootPending = true;         // reboot -> applySdUpdate flashes it
+        ble_shared::rebootForUpdate();   // reboot -> applySdUpdate flashes it
     } else {
         otaPhase = 0;
         uint8_t e[2] = {0xAF, 0xE0};     // SD write failed
@@ -2018,8 +2554,29 @@ void otaCommit() {
 }
 
 void begin() {
+    // The legacy characteristics (NimBLE host task) and the link task share
+    // the feature code below; these guard the parts that keep static state.
+    sharedLocMutex = xSemaphoreCreateMutex();
+    sharedTileMutex = xSemaphoreCreateMutex();
+    sharedDashMutex = xSemaphoreCreateMutex();
     routeBuf = (char*)heap_caps_malloc(ROUTE_MAX, MALLOC_CAP_SPIRAM);
     NimBLEDevice::setMTU(247);   // ask for a large MTU for fast transfers
+
+    // Fixed pairing: every app characteristic needs an authenticated (passkey,
+    // Secure Connections, so bonded) link, and so does every CCCD — set before
+    // the server starts, because the host reads the CCCD permission when it
+    // registers the descriptors. A phone that isn't paired gets "insufficient
+    // authentication" on its first read, write or subscribe, which is also
+    // what makes iOS/Android start pairing on an unpaired device. Pushes below
+    // are gated on phoneConnected (= admitted) as well.
+    ble_pair_guard_harden();
+    ble_pair_guard_set_refuse(refuseRepeatPairing);
+    constexpr uint32_t kR = NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC |
+                            NIMBLE_PROPERTY::READ_AUTHEN;
+    constexpr uint32_t kW = NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC |
+                            NIMBLE_PROPERTY::WRITE_AUTHEN;
+    constexpr uint32_t kWNR = NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC |
+                              NIMBLE_PROPERTY::WRITE_AUTHEN;
 
     NimBLEServer* server = NimBLEDevice::createServer();
     server->setCallbacks(new ServerCb());
@@ -2027,78 +2584,109 @@ void begin() {
 
     settingsChr = svc->createCharacteristic(
         CHR_SETTINGS,
-        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY);
+        kR | kW | NIMBLE_PROPERTY::NOTIFY);
     settingsChr->setCallbacks(new SettingsCb());
     writeSettingsValue(settingsChr);
 
     statusChr = svc->createCharacteristic(
-        CHR_STATUS, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+        CHR_STATUS, kR | NIMBLE_PROPERTY::NOTIFY);
 
     routeChr = svc->createCharacteristic(
-        CHR_ROUTE, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY);
+        CHR_ROUTE, kW | NIMBLE_PROPERTY::NOTIFY);
     routeChr->setCallbacks(new RouteCb());
 
     ridesChr = svc->createCharacteristic(
-        CHR_RIDES, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY);
+        CHR_RIDES, kW | NIMBLE_PROPERTY::NOTIFY);
     ridesChr->setCallbacks(new RidesCb());
 
     otaChr = svc->createCharacteristic(
         CHR_OTA,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY);
+        kW | kWNR | NIMBLE_PROPERTY::NOTIFY);
     otaChr->setCallbacks(new OtaCb());
 
     sensorsChr = svc->createCharacteristic(
-        CHR_SENSORS, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY);
+        CHR_SENSORS, kW | NIMBLE_PROPERTY::NOTIFY);
     sensorsChr->setCallbacks(new SensorsCb());
 
     mapChr = svc->createCharacteristic(
         CHR_MAP,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY);
+        kW | kWNR | NIMBLE_PROPERTY::NOTIFY);
     mapChr->setCallbacks(new MapCb());
 
     agnssChr = svc->createCharacteristic(
         CHR_AGNSS,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY);
+        kW | kWNR | NIMBLE_PROPERTY::NOTIFY);
     agnssChr->setCallbacks(new AgnssCb());
 
     dashChr = svc->createCharacteristic(
         CHR_DASH,
-        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY,
+        kR | kW | NIMBLE_PROPERTY::NOTIFY,
         DASH_TEXT_MAX);   // a 4-page config outgrows the 512 B default
     dashChr->setCallbacks(new DashCb());
     writeDashValue(dashChr);
 
     meshChr = svc->createCharacteristic(
         CHR_MESH,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY);
+        kW | kWNR | NIMBLE_PROPERTY::NOTIFY);
     meshChr->setCallbacks(new MeshCb());
 
     mediaChr = svc->createCharacteristic(
         CHR_MEDIA,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY);
+        kW | kWNR | NIMBLE_PROPERTY::NOTIFY);
     mediaChr->setCallbacks(new MediaCb());
 
     workoutChr = svc->createCharacteristic(
         CHR_WORKOUT,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY);
+        kW | kWNR | NIMBLE_PROPERTY::NOTIFY);
     workoutChr->setCallbacks(new WorkoutCb());
 
     svc->start();
 
-    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-    adv->addServiceUUID(SVC_UUID);
-    adv->setName("OpenTrailPaper");
-    adv->enableScanResponse(true);
-    NimBLEDevice::startAdvertising();
+    // The phone link (docs/ble-link.md), a service of its own on the UUIDs
+    // the unreleased LIVE stream used. Apps that predate it never look for
+    // it, and keep to the characteristics above.
+    phone_link::begin(server, kW | kWNR);
+
+    // Pairing state comes straight from the bond store, so a device updated
+    // from before fixed pairing boots paired to whatever phone(s) it already
+    // had (see "Fixed pairing" above).
+    phoneBonds = countPhoneBonds();
+    {
+        char n[sizeof(phoneNameCache)];
+        snprintf(n, sizeof(n), "%s", settings::phoneName());
+        memcpy(phoneNameCache, n, sizeof(n));
+    }
+    diag::log("ble: %d phone bond(s) of %d stored — %s", phoneBonds.load(),
+              NimBLEDevice::getNumBonds(),
+              phoneBonds.load() > 0 ? "paired, other phones refused"
+                                    : "not paired, open to the first phone");
+    applyAdvertising();
 
     Serial.println("[srv] GATT server advertising as OpenTrailPaper");
 }
 
+bool phonePaired() { return phoneBonds.load() > 0 && !unpairPending; }
+int pairedPhoneCount() { return unpairPending ? 0 : phoneBonds.load(); }
+const char* pairedPhoneName() { return phonePaired() ? phoneNameCache : ""; }
+void requestUnpair() { unpairPending = true; }
+
+void notePhoneName(const char* utf8) {
+    if (!utf8 || !linkAdmitted) return;
+    char folded[sizeof(phoneNameCache)];
+    foldName(utf8, folded, sizeof(folded));
+    if (!folded[0]) return;
+    memcpy(phoneNameCache, folded, sizeof(folded));
+    settings::setPhoneName(folded);
+    diag::log("ble: paired phone is \"%s\"", folded);
+}
+
 void pushSettingsToPhone() { settingsDirty = true; }
+void pushMapLayersToPhone() { mapLayersPushDue = true; }
 void reportInterval() { intervalReportPending = true; }
 void requestFastInterval() { noteBulk(); intervalReportPending = true; }
 
 bool isPhoneConnected() { return phoneConnected; }
+bool linkPending() { return linkUp && !linkAdmitted && !linkRefused; }
 unsigned long phoneConnectionId() { return phoneConnectionEpoch.load(); }
 bool linkRelaxed() { return linkIntervalLong; }
 bool relaxedSleepAllowed() { return relaxedSleepOk; }
@@ -2109,6 +2697,37 @@ void setRelaxedSleepExperiment(bool on) {
 }
 
 void mediaCommand(unsigned char cmd) { mediaCmdPending = cmd; }
+
+std::atomic<int> showPageReq{-1};
+int takeShowPage() { return showPageReq.exchange(-1); }
+
+unsigned char takeStopwatchCommand() {
+    uint8_t op = 0;
+    portENTER_CRITICAL(&liveSwMux);
+    if (liveSwCount) {
+        op = liveSwQueue[liveSwHead];
+        liveSwHead = (liveSwHead + 1) % LIVE_SW_QUEUE;
+        --liveSwCount;
+    }
+    portEXIT_CRITICAL(&liveSwMux);
+    return op;
+}
+
+void publishLiveView(const LiveView& v) {
+    portENTER_CRITICAL(&liveViewMux);
+    // A change the app should see at once (not the running clock or the lap
+    // averages, which the next 1 Hz frame carries anyway).
+    uint8_t changed = 0;
+    if (v.page != liveView.page || v.pageCount != liveView.pageCount ||
+        v.screen != liveView.screen)
+        changed |= ble_shared::LIVE_CHANGED_VIEW;
+    if (v.swRunning != liveView.swRunning || v.swAccumMs != liveView.swAccumMs ||
+        v.swStartMs != liveView.swStartMs || v.swLaps != liveView.swLaps)
+        changed |= ble_shared::LIVE_CHANGED_STOPWATCH;
+    liveView = v;
+    portEXIT_CRITICAL(&liveViewMux);
+    if (changed) liveViewChanges.fetch_or(changed);
+}
 
 unsigned int pairingCode() {
     // Self-expires: an abandoned iOS dialog never completes authentication,
@@ -2123,17 +2742,44 @@ bool takeDashChanged() {
     return true;
 }
 
-bool updateInProgress() { return otaPhase != 0; }
+// The popup shows whichever update runs: the legacy OTA characteristic's, or
+// the link's TARGET_FIRMWARE upload (one at a time: each refuses while the
+// other is busy).
+bool updateInProgress() { return otaPhase != 0 || linkUpdPhase != 0; }
 int updatePercent() {
     if (otaPhase == 1) return otaBufCap ? (int)((uint64_t)otaBufLen * 100 / otaBufCap) : 0;
+    if (otaPhase == 0 && linkUpdPhase == 1)
+        return linkUpdTotal ? (int)((uint64_t)linkUpdGot * 100 / linkUpdTotal) : 0;
     return 100;   // installing
 }
-const char* updatePhase() { return otaPhase == 2 ? "Installing" : "Downloading"; }
+const char* updatePhase() {
+    const int ph = otaPhase ? otaPhase : linkUpdPhase;
+    return ph == 2 ? "Installing" : "Downloading";
+}
 
 void task(void*) {
     uint32_t lastStatus = 0;
     for (;;) {
         servicePhoneInterval();
+        serviceUnpair();
+        // A link that hasn't proven it holds our bond doesn't get to sit on
+        // the device's one phone slot (advertising stops while it's up). A
+        // bonded phone encrypts within a second of connecting — the AMS
+        // security request at 1.5 s makes sure of it even with no app open —
+        // so 20 s is generous; unpaired, the rider needs time to type the
+        // passkey, and the code sheet itself expires at 60 s.
+        if (linkUp && !linkAdmitted &&
+            millis() - connAtMs > (phoneBonds.load() > 0 ? 20000u : 90000u)) {
+            uint16_t h = linkHandle;
+            if (phoneBonds.load() > 0) kickLink(h, "never proved its bond");
+            else {
+                diag::log("ble: link never paired in 90 s — dropping it so "
+                          "another phone can connect");
+                NimBLEDevice::getServer()->disconnect(h);
+            }
+            connAtMs = millis();   // one request per window, not one per pass
+        }
+        if (!linkUp && advDirty) applyAdvertising();
         // A download that stalls (app backgrounded/killed without a clean
         // disconnect) must not leave the device stuck on the update popup.
         if (otaPhase == 1 && millis() - otaLastDataMs > 20000) {
@@ -2150,29 +2796,65 @@ void task(void*) {
             mediaArtPending = false;
             media::commitArt();
         }
+        // From here on, every PUSH goes on exactly one path: the link when this
+        // connection said Hello there, else the legacy characteristic. Answers
+        // to legacy writes stay on the legacy characteristics.
+        const bool viaLink = phone_link::active();
+        static uint32_t trackSentVer = 0;
+        if (mediaCapsPending) {
+            mediaCapsPending = false;
+            if (mediaChr && phoneConnected) {
+                uint8_t pkt[2] = {0xA1, MEDIA_CAP_TONE_ART | MEDIA_CAP_AMS_TRACK |
+                                        MEDIA_CAP_REMOTE};
+                mediaChr->setValue(pkt, 2);
+                mediaChr->notify();
+                mediaTrackFeed = true;
+                trackSentVer = 0;   // and tell it what AMS is playing right now
+            }
+        }
+        // AMS delivers title, artist and album as separate updates; wait for a
+        // quiet 300 ms so the app gets the whole track in one packet.
+        if (mediaTrackFeed && mediaChr && phoneConnected && !viaLink) {
+            uint32_t ver = media::amsTrackVersion();
+            if (ver != 0 && ver != trackSentVer &&
+                millis() - media::amsTrackChangedMs() >= 300) {
+                trackSentVer = ver;
+                const MediaState& st = media::get();
+                uint8_t pkt[1 + 3 * (MEDIA_TRACK_FIELD_MAX + 1)];
+                size_t n = 0;
+                pkt[n++] = 0xA2;
+                n += putTrackField(pkt + n, st.title, MEDIA_TRACK_FIELD_MAX);
+                n += putTrackField(pkt + n, st.artist, MEDIA_TRACK_FIELD_MAX);
+                n += putTrackField(pkt + n, st.album, MEDIA_TRACK_FIELD_MAX);
+                mediaChr->setValue(pkt, n);
+                mediaChr->notify();
+            }
+        }
         ams::tick();
         if (uint8_t mc = mediaCmdPending) {
             mediaCmdPending = 0;
             // AMS reaches every player and works with the app killed; the
             // app-notify path is the fallback when pairing was declined.
-            if (!ams::sendCommand(mc) && mediaChr && phoneConnected) {
-                uint8_t pkt[2] = {0xA0, mc};
-                mediaChr->setValue(pkt, 2);
-                mediaChr->notify();
+            if (!ams::sendCommand(mc) && phoneConnected) {
+                if (viaLink) {
+                    phone_link::pushMediaCommand(mc);
+                } else if (mediaChr) {
+                    uint8_t pkt[2] = {0xA0, mc};
+                    mediaChr->setValue(pkt, 2);
+                    mediaChr->notify();
+                }
             }
         }
         if (dashApplyPending && sdFree) {
             dashApplyPending = false;
             const char* reason = nullptr;
-            if (dash_config::applyText(dashPendingText, &reason)) {
-                dashDirty = true;            // repaint with the new layout
-            } else {
+            if (!ble_shared::applyDash(dashPendingText, &reason))
                 diag::log("dash: app layout rejected (%s)", reason ? reason : "?");
-            }
             // Notify what the device ACTUALLY holds, whether the write took or
             // not, so the app's editor cannot sit showing a layout that was
-            // rejected — and so a send that silently failed is visible.
-            if (dashChr) {
+            // rejected — and so a send that silently failed is visible. (A
+            // link app gets the new layout as a DashConfig push instead.)
+            if (dashChr && !viaLink) {
                 writeDashValue(dashChr);
                 // A notification carries at most MTU-3 bytes, and a multi-page
                 // config no longer fits — the app was receiving the first 244
@@ -2201,16 +2883,35 @@ void task(void*) {
         }
         if (tileListReq && sdFree) {
             tileListReq = false;         // enumerate SD H3 tile ids for dedup
-            sendTileList();
+            sendTileList(false, tileListVersions);
+        }
+        if (poiListReq && sdFree) {
+            poiListReq = false;          // which tiles already have their POIs
+            sendTileList(true, poiListVersions);
+        }
+        if (mapLayersPushDue && phoneConnected) {   // device-side layer edit
+            mapLayersPushDue = false;
+            if (viaLink) phone_link::push(phone_link::PUSH_MAP_LAYERS);
+            else mapLayersNotify = true;
+        }
+        if (mapLayersNotify && mapChr && phoneConnected) {
+            mapLayersNotify = false;
+            const uint16_t m = settings::mapLayers();
+            uint8_t pkt[3] = {0xE0, (uint8_t)(m & 0xFF), (uint8_t)(m >> 8)};
+            sendChunk(mapChr, pkt, 3);
         }
         if (otaRebootPending) {          // OTA committed — reboot into new image
             vTaskDelay(pdMS_TO_TICKS(1500));   // let the success notify flush
             esp_restart();
         }
-        if (settingsDirty && settingsChr) {   // device-side edit -> mirror to phone
+        if (settingsDirty && settingsChr && phoneConnected) {   // device-side edit -> mirror to phone
             settingsDirty = false;
-            writeSettingsValue(settingsChr);
-            settingsChr->notify();
+            if (viaLink) {
+                phone_link::push(phone_link::PUSH_SETTINGS);
+            } else {
+                writeSettingsValue(settingsChr);
+                settingsChr->notify();
+            }
         }
         // Service pending ride/route requests (they read the SD) — but only when
         // a host computer isn't using the card; otherwise leave them queued.
@@ -2249,11 +2950,7 @@ void task(void*) {
             }
             if (workoutReq == WREQ_DELETE) {
                 workoutReq = WREQ_NONE;
-                char path[96];
-                snprintf(path, sizeof(path), "/workouts/%s", workoutReqName);
-                sdLock();
-                bool ok = SD.remove(path);
-                sdUnlock();
+                const bool ok = ble_shared::deleteWorkout(workoutReqName);
                 workoutAck(ok, ok ? "deleted" : "delete failed");
             } else if (workoutReq == WREQ_LOAD) {
                 workoutReq = WREQ_NONE;
@@ -2271,6 +2968,14 @@ void task(void*) {
                 workoutListPending = false;
                 sendWorkoutList();
             }
+            if (segSubmitPending) {
+                segSubmitPending = false;
+                const char* err = "upload too large";
+                const bool ok = segBuf && !segOverflow &&
+                                segments::submit(segBuf, segLen, &err);
+                if (!ok) diag::log("segments: upload refused (%s)", err);
+                segAck = ok ? 2 : 3;
+            }
         }
         if (sensorReq == SREQ_LIST) {
             sensorReq = SREQ_NONE;
@@ -2282,13 +2987,34 @@ void task(void*) {
             int a = pendingRouteAck; pendingRouteAck = 0;
             notifyByte2(a == 1 ? 0x23 : 0x24);
         }
+        if (routeChr && segAck) {
+            const int a = segAck; segAck = 0;
+            const int n = segments::count();
+            const uint16_t c = n < 0 ? 0xFFFF : (uint16_t)n;
+            // The fifth byte: the newest blob version this firmware reads,
+            // so the app sends elevation (v2) only to firmware that takes it.
+            uint8_t pkt[5] = {0x25, (uint8_t)(a - 1), (uint8_t)(c & 0xFF),
+                              (uint8_t)(c >> 8), seg::BLOB_VERSION};
+            routeChr->setValue(pkt, sizeof(pkt));
+            routeChr->notify();
+        }
         // Workout progress: pushed on any command, and each second while the
         // session clock runs so the app's screen counts down live. RAM only.
         {
             static uint32_t lastWkStatus = 0;
+            // A device-side load or unload (the picker, its Back) changes
+            // what the app should show too.
+            static uint32_t seenWkVersion = 0;
+            const uint32_t wkVer = workout_service::version();
+            if (wkVer != seenWkVersion) {
+                seenWkVersion = wkVer;
+                workoutStatusDirty = true;
+            }
             bool tick = workout_service::running() &&
                         millis() - lastWkStatus > 1000;
-            if (workoutChr && phoneConnected && (workoutStatusDirty || tick)) {
+            if (viaLink) {
+                workoutStatusDirty = false;   // the link task pushes its own
+            } else if (workoutChr && phoneConnected && (workoutStatusDirty || tick)) {
                 workoutStatusDirty = false;
                 lastWkStatus = millis();
                 sendWorkoutStatus();
@@ -2303,20 +3029,35 @@ void task(void*) {
             // phoneConnected first: takeChanged() CLEARS the flag, and consuming
             // it with nobody listening would throw the notification away.
             if (phoneConnected && mesh_service::takeChanged()) {
-                uint8_t b = 0x96;
-                meshNotify(&b, 1);
+                if (viaLink) {
+                    phone_link::push(phone_link::PUSH_MESH_CHANGED);
+                } else {
+                    uint8_t b = 0x96;
+                    meshNotify(&b, 1);
+                }
             }
             serviceMeshRequests();
         }
+
+        serviceGattChanged();
 
         vTaskDelay(pdMS_TO_TICKS(100));
         if (!statusChr || millis() - lastStatus < 1000) continue;
         lastStatus = millis();
 
+        // A clock the phone set keeps running off the system clock until GPS
+        // has a fix and its own time (see applyPhoneLocation).
+        if (phoneClockSet) {
+            g_state.with([](RideState& st) {
+                if (!st.gpsFix) { st.utc = time(nullptr); st.timeValid = true; }
+            });
+        }
+
         // While the app's sensor screen is open, push the list ~every 2 s so
         // discovered/connected changes show up live.
         static uint32_t lastSensorPush = 0;
-        if (sensorsStreaming && phoneConnected && millis() - lastSensorPush > 2000) {
+        if (sensorsStreaming && phoneConnected && !phone_link::active() &&
+            millis() - lastSensorPush > 2000) {
             lastSensorPush = millis();
             sendSensorList();
         }
@@ -2326,7 +3067,7 @@ void task(void*) {
 
         // Safety net: make sure we're discoverable whenever no phone is
         // connected, in case a disconnect ever slips past onDisconnect.
-        if (!phoneConnected) {
+        if (!linkUp && !unpairPending) {
             NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
             if (adv && !adv->isAdvertising()) NimBLEDevice::startAdvertising();
         }
@@ -2334,9 +3075,16 @@ void task(void*) {
         RideState s = g_state.snapshot();
         // { u8 flags, u8 battery, u8 sats, u8 hr, u16 power, u16 speed_x10,
         //   u16 remainingKm_x10 }
+        // flags: bit0 GPS fix, bit1 recording, bit2 route active, bit3 SD state
+        // reported (bits 4-5 are meaningful), bit4 no SD card, bit5 a card that
+        // will not mount (exFAT/unformatted). Bit 3 is what lets an app tell
+        // older firmware, which never sets bits 3-5, from "card is fine".
         uint8_t buf[10];
+        const uint8_t sd = ride_recorder::sdCardState();
         uint8_t flags = (s.gpsFix ? 1 : 0) | (s.recording ? 2 : 0) |
-                        (routes::active() ? 4 : 0);
+                        (routes::active() ? 4 : 0) | 8 |
+                        (sd == SD_CARD_NONE ? 16 : 0) |
+                        (sd == SD_CARD_UNREADABLE ? 32 : 0);
         buf[0] = flags;
         buf[1] = s.batteryPercent;
         buf[2] = s.satellites;
@@ -2349,10 +3097,297 @@ void task(void*) {
         buf[8] = rk & 0xFF; buf[9] = rk >> 8;
 
         statusChr->setValue(buf, sizeof(buf));
-        statusChr->notify();
+        // Admitted phone only: an unproven link may have subscribed (CCCDs
+        // are open) but gets nothing pushed to it.
+        // A link app gets this as LiveFrame RIDE instead.
+        if (phoneConnected && !phone_link::active()) statusChr->notify();
 
 
     }
 }
 
 }  // namespace ble_server
+
+// ---------------------------------------------------------------------------
+// Shared with the phone link (ble_shared.h): one function per feature.
+
+namespace ble_shared {
+
+bool phoneAdmitted() { return phoneConnected; }
+uint16_t phoneHandle() { return linkHandle; }
+uint16_t mtu() { return negotiatedMTU; }
+void noteBulk() { ::noteBulk(); }
+bool sdFree() { return !ride_recorder::isRecording() && !usb_storage::hostActive(); }
+
+void applySettings(const SettingsPatch& p) {
+    if (p.hasFtp) settings::setFtpWatts(p.ftpW);
+    if (p.hasTz) settings::setTzMinutes(p.tzMin);
+    if (p.hasMiles) settings::setUseMiles(p.useMiles);
+    if (p.hasBacklight) settings::setBacklight(p.backlight);
+    if (p.hasClock24) settings::setClock24h(p.clock24h);
+    if (p.hasUsbDrive) {
+        settings::setUsbDrive(p.usbDrive);
+        usb_storage::setDriveEnabled(p.usbDrive);   // apply immediately
+    }
+    // Out of range is refused (kept as is), not clamped: a typo of 210 mm
+    // must not become an 800 mm wheel.
+    if (p.hasWheel && !settings::setWheelCircMm(p.wheelMm))
+        Serial.printf("[srv] wheel circumference %d mm refused\n", p.wheelMm);
+    g_state.with([&](RideState& s) {
+        s.ftpW = (uint16_t)settings::ftpWatts();
+        s.tzMin = (int16_t)settings::tzMinutes();
+        s.useMiles = settings::useMiles();
+        s.clock24h = settings::clock24h();
+    });
+    Serial.printf("[srv] settings set: ftp=%d tz=%d miles=%d bl=%d wheel=%dmm\n",
+                  settings::ftpWatts(), settings::tzMinutes(), settings::useMiles(),
+                  settings::backlight(), settings::wheelCircMm());
+}
+
+void applyPhoneLocation(const PhoneFix& f) {
+    const bool haveTime = f.haveUtc && f.utc > 1735689600UL;
+    const double lat = f.latE7 / 1e7, lon = f.lonE7 / 1e7;
+    // Warm-start the receiver (throttled + no-fix-only inside the task).
+    gps_service::seedPosition(lat, lon, (time_t)f.utc, haveTime, 5000.0f);
+    settings::setLastPosition(lat, lon);
+    // Stash as the phone fallback fix (used when the device GPS is cold). The
+    // estimator is shared by the legacy write (host task) and the link task.
+    if (sharedLocMutex) xSemaphoreTake(sharedLocMutex, portMAX_DELAY);
+    const uint32_t nowMs = millis();
+    static phone_motion::Estimator motion;
+    motion.update(lat, lon, f.accM > 0 ? (float)f.accM : 0.0f, nowMs, f.speedMs,
+                  f.courseDeg);
+    g_state.with([&](RideState& st) {
+        st.phoneSpeedKmh = motion.speedKmh(nowMs);
+        st.phoneCourseValid = motion.courseValid();
+        st.phoneCourseDeg = motion.courseDeg();
+        st.phoneLat = lat;
+        st.phoneLon = lon;
+        if (f.haveAlt) st.phoneAltM = (float)f.altM;
+        st.phoneAccM = f.accM > 0 ? (float)f.accM : 0.0f;
+        st.phoneUtc = haveTime ? (time_t)f.utc : 0;
+        st.phoneFixValid = true;
+        st.phoneFixMs = nowMs;
+        // Speed/heading on the display while the phone is the source.
+        speed_source::publish(st, nowMs);
+    });
+    if (sharedLocMutex) xSemaphoreGive(sharedLocMutex);
+    if (haveTime) applyPhoneTime((time_t)f.utc);
+}
+
+// The clock (status bar, CLOCK field) otherwise waits for GPS time, which a
+// unit indoors after a reboot may not get for a long while. The phone's network
+// time is as good: it comes with the link's Hello on every connection and with
+// each phone location. It sets the system clock, which the server task's 1 Hz
+// pass reads back into RideState, until GPS has a fix and takes over.
+void applyPhoneTime(time_t utc) {
+    if (utc < 1735689600) return;   // before 2025: not a real clock
+    bool noGpsFix = false;
+    g_state.with([&](RideState& st) {
+        noGpsFix = !st.gpsFix;
+        if (noGpsFix) { st.utc = utc; st.timeValid = true; }
+    });
+    if (!noGpsFix) return;
+    struct timeval tv = {utc, 0};
+    settimeofday(&tv, nullptr);
+    phoneClockSet = true;
+}
+
+bool legacyUpdateBusy() { return ble_server::otaPhase != 0; }
+
+void setLinkUpdate(int phase, uint32_t got, uint32_t total) {
+    ble_server::linkUpdGot = got;
+    ble_server::linkUpdTotal = total;
+    ble_server::linkUpdPhase = phase;
+}
+
+bool saveFirmwareImage(const uint8_t* img, size_t len) {
+    if (!img || !len) return false;
+    bool ok = false;
+    sdLock();
+    SD.remove("/firmware.bin");
+    File f = SD.open("/firmware.bin", FILE_WRITE);
+    if (f) {
+        size_t wrote = 0;
+        while (wrote < len) {
+            size_t chunk = len - wrote < 8192 ? len - wrote : 8192;
+            size_t w = f.write(img + wrote, chunk);
+            if (w != chunk) break;
+            wrote += w;
+            // Same reason as the tile writes in map_store: a firmware image
+            // is ~2 MB of uninterrupted SD work, and the task watchdog does
+            // not care that it is making progress.
+            if ((wrote & 0x3FFF) == 0) vTaskDelay(1);
+        }
+        f.close();
+        ok = (wrote == len);
+        if (!ok) SD.remove("/firmware.bin");
+    }
+    sdUnlock();
+    return ok;
+}
+
+void rebootForUpdate() {
+    diag::flushToSD();
+    otaRebootPending = true;   // the server task restarts; applySdUpdate flashes
+}
+
+// FatFs's own f_readdir (name and size from the directory entry), not
+// File::openNextFile, which stat()s and fopen()s every entry by path — a FatFs
+// search from the top of the directory each time, quadratic in its size and
+// busy-waited at the card's 4 MHz. /logs holds a file a day plus crash reports,
+// and listing it (the app's log download) or /rides held core 0 long enough for
+// the task watchdog to reset the device. See map_store::listTileIds.
+bool listDir(Dir d, void (*cb)(const char* name, uint32_t size, void* ctx), void* ctx) {
+    const char* path = d == Dir::Rides ? RIDE_DIR
+                     : d == Dir::Logs ? "/logs"
+                     : d == Dir::Routes ? "/routes" : "/workouts";
+    auto want = [d](const char* base) {
+        if (d == Dir::Logs) return strstr(base, ".log") != nullptr;
+        if (d == Dir::Workouts) return base[0] != '.';   // macOS AppleDouble noise
+        return true;
+    };
+    struct Walk { FF_DIR dir; FILINFO fi; };   // FILINFO: a 256-byte name buffer
+    Walk* w = (Walk*)heap_caps_malloc(sizeof(Walk), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!w) w = (Walk*)malloc(sizeof(Walk));
+    if (!w) return false;
+    uint32_t since = millis();
+    sdLock();
+    bool opened = false;
+    for (int drv = 0; drv < FF_VOLUMES && !opened; ++drv) {
+        char fpath[32];
+        snprintf(fpath, sizeof(fpath), "%d:%s", drv, path);
+        opened = f_opendir(&w->dir, fpath) == FR_OK;
+    }
+    if (opened) {
+        while (f_readdir(&w->dir, &w->fi) == FR_OK && w->fi.fname[0]) {
+            if (!(w->fi.fattrib & AM_DIR) && want(w->fi.fname))
+                cb(w->fi.fname, (uint32_t)w->fi.fsize, ctx);
+            // Let the radio, the recorder and core 0's idle task in.
+            if (millis() - since >= 30) {
+                sdUnlock();
+                vTaskDelay(pdMS_TO_TICKS(2));
+                sdLock();
+                since = millis();
+            }
+        }
+        f_closedir(&w->dir);
+    }
+    sdUnlock();
+    free(w);
+    return opened;
+}
+
+static bool removeIn(const char* dir, const char* name) {
+    char path[96];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    sdLock();
+    const bool ok = SD.remove(path);
+    sdUnlock();
+    return ok;
+}
+
+bool deleteRide(const char* name) {
+    const bool ok = removeIn(RIDE_DIR, name);
+    Serial.printf("[srv] deleted ride %s\n", name);
+    return ok;
+}
+
+bool deleteRoute(const char* name) {
+    const bool ok = removeIn("/routes", name);
+    // If the deleted route is the one currently loaded, drop it too.
+    if (strcmp(routes::activeName(), name) == 0) routes::clearRoute();
+    Serial.printf("[srv] deleted route %s\n", name);
+    return ok;
+}
+
+bool deleteWorkout(const char* name) {
+    const bool ok = removeIn("/workouts", name);
+    if (ok) workout_service::requestListRefresh();   // the picker
+    return ok;
+}
+
+WorkoutSave saveWorkout(const char* name, const char* data, size_t len, const char** reason) {
+    char path[96];
+    snprintf(path, sizeof(path), "/workouts/%s", name);
+    sdLock();
+    if (!sdExists("/workouts")) SD.mkdir("/workouts");
+    File f = SD.open(path, FILE_WRITE);
+    bool ok = false;
+    if (f) {
+        ok = f.write((const uint8_t*)data, len) == len;
+        f.close();
+    }
+    sdUnlock();
+    if (!ok) return WorkoutSave::IoError;
+    diag::log("workout: received %s (%u bytes) from the app", name, (unsigned)len);
+    const bool loaded = workout_service::load(name, reason);
+    workout_service::requestListRefresh();   // the picker lists it next time
+    return loaded ? WorkoutSave::Ok : WorkoutSave::LoadFailed;
+}
+
+bool lockTileList(bool poi, bool versions, TileListing& out) {
+    // PSRAM, and sized to the whole index. At 512 in .bss this was both 12 KB
+    // of the internal RAM the display and BLE controller are short of, AND a
+    // silent truncation: a rider past 512 tiles kept being offered tiles the
+    // device already had, because the list the app dedups against stopped.
+    constexpr int TILE_LIST_MAX = 4096;
+    static_assert(tile_versions::VER_MAX == 24, "TileListing.vers is char[24]");
+    if (sharedTileMutex) xSemaphoreTake(sharedTileMutex, portMAX_DELAY);
+    static char (*ids)[24] = nullptr;
+    if (!ids) {
+        ids = (char(*)[24])heap_caps_malloc((size_t)TILE_LIST_MAX * 24, MALLOC_CAP_SPIRAM);
+        if (!ids) {
+            diag::log("tile list: no PSRAM for %d ids", TILE_LIST_MAX);
+            if (sharedTileMutex) xSemaphoreGive(sharedTileMutex);
+            return false;
+        }
+    }
+    // Only for a versioned list, so firmware talking to an older app never
+    // allocates them.
+    static uint32_t* sizes = nullptr;
+    static char (*vers)[tile_versions::VER_MAX] = nullptr;
+    if (versions && !sizes) {
+        sizes = (uint32_t*)heap_caps_malloc((size_t)TILE_LIST_MAX * 4, MALLOC_CAP_SPIRAM);
+        vers = (char(*)[tile_versions::VER_MAX])heap_caps_malloc(
+            (size_t)TILE_LIST_MAX * tile_versions::VER_MAX, MALLOC_CAP_SPIRAM);
+        if (!sizes || !vers) {
+            diag::log("tile list: no PSRAM for versions");
+            heap_caps_free(sizes); heap_caps_free(vers);
+            sizes = nullptr; vers = nullptr;
+        }
+    }
+    if (!sizes) versions = false;
+    const int n = map_store::listTileIds(ids, TILE_LIST_MAX, poi ? ".poi" : ".ebm",
+                                         versions ? sizes : nullptr);
+    if (versions) map_store::tileVersions(ids, sizes, n, poi, vers);
+    out.ids = ids;
+    out.vers = versions ? vers : nullptr;
+    out.n = n;
+    return true;
+}
+
+void unlockTileList() {
+    if (sharedTileMutex) xSemaphoreGive(sharedTileMutex);
+}
+
+bool applyDash(const char* text, const char** reason) {
+    if (sharedDashMutex) xSemaphoreTake(sharedDashMutex, portMAX_DELAY);
+    const bool ok = dash_config::applyText(text, reason);
+    if (sharedDashMutex) xSemaphoreGive(sharedDashMutex);
+    if (ok) dashDirty = true;   // the UI task repaints with the new layout
+    return ok;
+}
+
+void readLiveView(ble_server::LiveView& out) {
+    portENTER_CRITICAL(&ble_server::liveViewMux);
+    out = ble_server::liveView;
+    portEXIT_CRITICAL(&ble_server::liveViewMux);
+}
+
+uint8_t takeLiveViewChanges() { return ble_server::liveViewChanges.exchange(0); }
+
+void queueStopwatch(uint8_t op) { ble_server::liveSwPush(op); }
+void queueShowPage(uint32_t page) { ble_server::showPageReq.store(page > 255 ? 255 : (int)page); }
+
+}  // namespace ble_shared

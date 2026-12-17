@@ -7,26 +7,60 @@ struct BikeGPSCompanionApp: App {
     @StateObject private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
 
-    init() { SyncAccounts.configureAppCheck() }
+    init() {
+        SyncAccounts.configureAppCheck()
+        // Up before any transfer: it ends Live Activities a killed run left
+        // behind, and watches for the app leaving the foreground.
+        TransferCenter.shared.runDemoIfRequested()
+        PerfMonitor.shared.start()
+        #if DEBUG
+        LinkSelfTest.runIfAsked()   // -link-selftest: the phone link against a simulated device
+        #endif
+    }
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            RootView(ble: ble).equatable()
                 .environmentObject(ble)
                 .environmentObject(appState)
-                .tint(Palette.accent)
+                .tint(Palette.ink)
+                // The app is paper-and-ink by design (see Theme.swift): every
+                // Palette colour is a fixed light value. Left to follow a dark
+                // system appearance, the stock controls (segmented pickers,
+                // steppers, toggles, List/Form rows, sheets) went dark while the
+                // paper stayed cream — white-on-cream segments, invisible
+                // stepper glyphs, a black editor sheet. UIUserInterfaceStyle=Light
+                // in Info.plist pins every window and sheet; this keeps the
+                // SwiftUI environment in step with it.
+                .preferredColorScheme(.light)
                 // Strava / RideWithGPS sign-in returning through the URL scheme
                 // (normally the auth session catches it; this is the fallback).
                 .onOpenURL { url in Task { await SyncAccounts.shared.handle(callback: url) } }
-                // The one Bluetooth failure the rider must fix by hand: iOS
-                // holding a pairing the head unit no longer matches. Nothing on
-                // either side can delete the phone's keys, so the only honest
-                // move is to say exactly what to tap.
-                .alert("Bluetooth pairing is stale",
-                       isPresented: $ble.pairingLooksStale) {
+                // Fixed pairing: the device turned this phone away. Both causes
+                // need the rider's hands — on the device (unpair) and/or in iOS
+                // Settings (the old keys, which no app can delete) — so the
+                // only honest move is to say exactly what to tap.
+                .alert(ble.pairingIssue.map(PairingCopy.title) ?? "",
+                       isPresented: Binding(get: { ble.pairingIssue != nil },
+                                            set: { if !$0 { ble.pairingIssue = nil } }),
+                       presenting: ble.pairingIssue) { issue in
+                    if issue == .notRecognised && ble.pairedDeviceId != nil {
+                        Button("Forget Device in App", role: .destructive) { ble.forgetDevice() }
+                    }
                     Button("OK", role: .cancel) {}
-                } message: {
-                    Text("Your iPhone remembers an old pairing for the head unit, so connections keep failing.\n\nGo to Settings \u{2192} Bluetooth, tap \u{24D8} next to \u{201C}OpenTrailPaper\u{201D}, choose Forget This Device — then come back and reconnect.")
+                } message: { issue in
+                    Text(PairingCopy.message(issue))
+                }
+                // The dashboard was edited in the app while disconnected AND
+                // changed on the device meanwhile: never overwrite either
+                // silently. App-wide, since the reconnect can happen anywhere.
+                .alert("Dashboard changed in both places",
+                       isPresented: Binding(get: { ble.dashConflict != nil }, set: { _ in }),
+                       presenting: ble.dashConflict) { _ in
+                    Button("Keep phone version") { ble.resolveDashConflict(keepPhone: true) }
+                    Button("Keep device version") { ble.resolveDashConflict(keepPhone: false) }
+                } message: { c in
+                    Text("You edited the dashboard layout in the app while your OpenTrailPaper was away (\(c.editedAt.formatted(date: .abbreviated, time: .shortened))), and the layout on the device has changed since. Which one should both keep?")
                 }
         }
         // Coming back from the Settings app is the one way a permission changes
@@ -54,28 +88,57 @@ final class AppState: ObservableObject {
     @Published var showTutorial: Bool = RootView.shouldOnboard
 }
 
-struct RootView: View {
-    @EnvironmentObject var ble: BLEManager
+struct RootView: View, Equatable {
+    // Not @EnvironmentObject: observing the whole manager re-ran this body —
+    // and re-laid-out every live tab under it — on each BLE publish (status
+    // alone is every second), which stuttered scrolling. Only the Mesh
+    // badge's count is watched here; see BLEScope.
+    @StateObject private var unread: BLEScope<Int>
+    private var ble: BLEManager { unread.ble }
     @EnvironmentObject var appState: AppState
     @State private var tab = RootView.initialTab
+    /// The tab bar is drawn over the TabView, which rises with the keyboard,
+    /// so it would ride up on top of it (the selected cell's black block
+    /// showing just above the keys). Put away while typing, as the system
+    /// tab bar is.
+    @State private var keyboardUp = false
 
-    init() { RootView.configureAppearance() }
+    init(ble: BLEManager) {
+        _unread = StateObject(wrappedValue: BLEScope(ble) { $0.meshState.unread })
+        RootView.configureAppearance()
+    }
+    nonisolated static func == (a: RootView, b: RootView) -> Bool { true }
 
     var body: some View {
+        let _ = PerfMonitor.body("Root")
+        // The system tab bar can't be squared, inverted or ruled, so it is
+        // hidden and drawn here instead (EinkTabBar). TabView still owns the
+        // tabs, so each keeps its navigation and scroll state when switched.
         TabView(selection: $tab) {
-            RideView()
-                .tabItem { Label("Ride", systemImage: "speedometer") }.tag(0)
-            RouteView()
-                .tabItem { Label("Route", systemImage: "map") }.tag(1)
-            RidesView()
-                .tabItem { Label("Rides", systemImage: "list.bullet.rectangle") }.tag(2)
-            MeshView()
-                .tabItem { Label("Mesh", systemImage: "dot.radiowaves.left.and.right") }
-                .badge(ble.meshState.unread)
-                .tag(3)
-            SettingsView()
-                .tabItem { Label("Settings", systemImage: "slider.horizontal.3") }.tag(4)
+            // The live stream goes to the Ride tab only (see DeviceLive).
+            RideView().environmentObject(ble.live)
+                .einkTabBarInset(!keyboardUp).tag(0).toolbar(.hidden, for: .tabBar)
+            RouteTab().einkTabBarInset(!keyboardUp).tag(1).toolbar(.hidden, for: .tabBar)
+            RidesTab().einkTabBarInset(!keyboardUp).tag(2).toolbar(.hidden, for: .tabBar)
+            MeshTab().einkTabBarInset(!keyboardUp).tag(3).toolbar(.hidden, for: .tabBar)
+            SettingsTab().einkTabBarInset(!keyboardUp).tag(4).toolbar(.hidden, for: .tabBar)
         }
+        // Drawn over the TabView; each tab insets its own content by the
+        // bar's height (`einkTabBarInset`), since a TabView does not pass a
+        // safe-area inset of its own on to its pages.
+        .overlay(alignment: .bottom) {
+            if !keyboardUp {
+                EinkTabBar(selection: $tab, badges: [3: ble.meshState.unread])
+                    .environmentObject(ble)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardUp = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardUp = false
+        }
+        .toggleStyle(EinkToggleStyle())
         .fullScreenCover(isPresented: $appState.showTutorial) {
             OnboardingView {
                 UserDefaults.standard.set(true, forKey: BLEManager.onboardedKey)
@@ -85,33 +148,16 @@ struct RootView: View {
         }
     }
 
-    // Cream tab bar with a vermilion selected state and Barlow labels, matching
-    // the mockup. UIKit appearance because SwiftUI's TabView renders a UITabBar.
+    // Square black-and-white UIKit chrome (nav bars, segmented pickers…).
     static func configureAppearance() {
-        let paper = UIColor(Palette.paper)
-        let accent = UIColor(Palette.accent)
-        let muted = UIColor(Palette.muted)
-
+        EinkAppearance.apply()
+        // Kept for anything that still shows a system tab bar.
         let tab = UITabBarAppearance()
         tab.configureWithOpaqueBackground()
-        tab.backgroundColor = paper
-        tab.shadowColor = UIColor(Palette.hairline)
-        let labelFont = UIFont(name: "BarlowCondensed-SemiBold", size: 11) ?? .systemFont(ofSize: 11)
-        for item in [tab.stackedLayoutAppearance, tab.inlineLayoutAppearance, tab.compactInlineLayoutAppearance] {
-            item.normal.iconColor = muted
-            item.selected.iconColor = accent
-            item.normal.titleTextAttributes = [.foregroundColor: muted, .font: labelFont]
-            item.selected.titleTextAttributes = [.foregroundColor: accent, .font: labelFont]
-        }
+        tab.backgroundColor = .white
+        tab.shadowColor = .black
         UITabBar.appearance().standardAppearance = tab
         UITabBar.appearance().scrollEdgeAppearance = tab
-
-        let nav = UINavigationBarAppearance()
-        nav.configureWithOpaqueBackground()
-        nav.backgroundColor = paper
-        nav.shadowColor = .clear
-        UINavigationBar.appearance().standardAppearance = nav
-        UINavigationBar.appearance().scrollEdgeAppearance = nav
     }
 
     // Lets UI screenshots open a specific tab via a launch argument.
@@ -122,7 +168,7 @@ struct RootView: View {
         if a.contains("-tab-mesh") || a.contains(where: { $0.hasPrefix("-demo-mesh") }) {
             return 3
         }
-        if a.contains("-tab-settings") { return 4 }
+        if a.contains("-tab-settings") || a.contains(where: { $0.hasPrefix("-demo-maps") }) { return 4 }
         return 0
     }
 
@@ -133,11 +179,89 @@ struct RootView: View {
         let a = ProcessInfo.processInfo.arguments
         if a.contains(where: { $0.hasPrefix("-onboarding") }) { return true }
         let demoFlags = ["-tab-route", "-tab-rides", "-tab-mesh", "-tab-settings",
-                         "-demo-route", "-demo-rides", "-demo-update", "-demo-dash",
+                         "-demo-route", "-demo-rides", "-demo-update", "-demo-dash", "-demo-live",
                          "-demo-mesh", "-demo-mesh-settings", "-demo-mesh-map",
                          "-demo-mesh-nodes", "-demo-mesh-channels",
-                         "-demo-mesh-share", "-demo-mesh-off"]
+                         "-demo-mesh-share", "-demo-mesh-off", "-demo-mesh-group", "-demo-transfer",
+                         "-demo-maps", "-demo-maps-coverage", "-demo-maps-layers"]
         if demoFlags.contains(where: a.contains) { return false }
         return !UserDefaults.standard.bool(forKey: BLEManager.onboardedKey)
+    }
+}
+
+/// The app's tab bar, drawn like the device's own chrome: a 3pt rule on top,
+/// square cells, CAPS labels, and the selected tab as a solid black cell.
+struct EinkTabBar: View {
+    static let height: CGFloat = Rule.title + 56
+    @Binding var selection: Int
+    var badges: [Int: Int] = [:]
+
+    private static let items: [(title: String, icon: String)] = [
+        ("Ride", "speedometer"),
+        ("Route", "map"),
+        ("Rides", "list.bullet.rectangle"),
+        ("Mesh", "dot.radiowaves.left.and.right"),
+        ("Settings", "slider.horizontal.3"),
+    ]
+
+    var body: some View {
+        // The bar runs down under the home indicator to the glass, and its
+        // icons and labels sit centred in all of it — not in the top 56pt
+        // with an empty band below.
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                Rectangle().fill(Palette.ink).frame(height: Rule.title)
+                HStack(spacing: 0) {
+                    ForEach(Array(Self.items.enumerated()), id: \.offset) { i, item in
+                        cell(i, item.title, item.icon)
+                    }
+                }
+                .frame(height: 56 + geo.safeAreaInsets.bottom)
+            }
+            .background(Palette.paper)
+            .ignoresSafeArea(edges: .bottom)
+        }
+        .frame(height: Self.height)
+    }
+
+    private func cell(_ i: Int, _ title: String, _ icon: String) -> some View {
+        let on = selection == i
+        let badge = badges[i] ?? 0
+        return Button { selection = i } label: {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .bold))
+                    .frame(height: 22)
+                    .overlay(alignment: .topTrailing) {
+                        if badge > 0 {
+                            Text(badge > 99 ? "99+" : "\(badge)")
+                                .font(BarlowFont.text(10, .bold))
+                                .padding(.horizontal, 4).padding(.vertical, 1)
+                                .foregroundStyle(on ? Palette.ink : Palette.paper)
+                                .background(on ? Palette.paper : Palette.ink)
+                                .overlay(Rectangle().strokeBorder(on ? Palette.ink : Palette.paper, lineWidth: 1))
+                                .offset(x: 12, y: -6)
+                        }
+                    }
+                Text(title.uppercased())
+                    .font(.custom("Barlow-Bold", fixedSize: 11)).tracking(1.5)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .foregroundStyle(on ? Palette.paper : Palette.ink)
+            .background(on ? Palette.ink : Palette.paper)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(badge > 0 ? "\(title), \(badge) unread" : title)
+        .accessibilityAddTraits(on ? [.isSelected, .isButton] : .isButton)
+        .accessibilityHint("Tab \(i + 1) of \(Self.items.count)")
+    }
+}
+
+extension View {
+    /// Keeps a tab's content clear of the overlaid EinkTabBar, while it shows.
+    func einkTabBarInset(_ shown: Bool = true) -> some View {
+        padding(.bottom, shown ? EinkTabBar.height : 0)
     }
 }

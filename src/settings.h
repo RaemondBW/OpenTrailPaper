@@ -12,6 +12,11 @@ void begin();
 
 int ftpWatts();
 // Structured workout: hold at every block boundary until resumed.
+bool panelScan();
+void setPanelScan(bool on);
+// Step past panel rows with nothing to drive (tools/epd_row_skip_patch.py).
+bool epdSkip();
+void setEpdSkip(bool on);
 bool workoutPauseEachBlock();
 void setWorkoutPauseEachBlock(bool on);
 void setFtpWatts(int w);
@@ -21,6 +26,12 @@ void setFtpWatts(int w);
 // wheel rotation and GPS speed — see ride_recorder.cpp.
 int autoPauseSec();
 void setAutoPauseSec(int s);
+
+// Wheel circumference for a speed sensor, mm (default 2105, 700x25c). Speed
+// and sensor distance are revolutions x this. Out-of-range values
+// (wheel_speed::kMinCircMm..kMaxCircMm) are refused: returns false, unchanged.
+int wheelCircMm();
+bool setWheelCircMm(int mm);
 
 int tzMinutes();
 void setTzMinutes(int m);
@@ -42,7 +53,7 @@ void setUsbDrive(bool on);
 bool showOffline();
 void setShowOffline(bool on);
 
-// kind: 0 HR, 1 Power, 2 Cadence, 3 Radar (matches ble_sensors). Several sensors can be
+// kind: 0 HR, 1 Power, 2 Cadence, 3 Radar, 4 Speed (matches ble_sensors). Several sensors can be
 // paired per kind (a strap and a trainer's simulated strap, two bikes' power
 // meters): pairing ADDS, most recent first, up to SENSOR_MAX_PAIRED. The
 // scanner connects to whichever paired one is advertising. sensorAddr() is
@@ -60,6 +71,17 @@ void clearSensorAddrs(int kind);
 // shows its identity even before it reconnects and across reboots.
 const char* sensorName(int kind);
 void setSensorName(int kind, const char* name);
+
+// The phone this device is paired with (fixed pairing, see ble_server.cpp).
+// The NimBLE bond store is what actually admits a phone; these only remember
+// WHO it is for the panel: the identity address of the last admitted phone and
+// the name it reports over GAP (ASCII-folded, "" until read). clearPhone() is
+// part of an unpair.
+const char* phoneName();
+const char* phoneId();
+void setPhoneId(const char* id);
+void setPhoneName(const char* name);
+void clearPhone();
 
 // Last known GPS position (map center across reboots). Returns false if
 // no position has ever been saved.
@@ -124,10 +146,23 @@ const char* meshLongName();
 const char* meshShortName();      // up to 4 glyphs, as Meshtastic apps show it
 void setMeshNames(const char* longName, const char* shortName);
 
+// This node's Curve25519 private key for Meshtastic PKI, generated once and then
+// kept for good: stock nodes pin the first public key they hear for a node and
+// drop every later NodeInfo that carries a different one, so a key that changed
+// would make this device unreachable by DM until each peer forgot it by hand.
+// False when none is stored yet.
+bool meshPrivateKey(uint8_t out[32]);
+void setMeshPrivateKey(const uint8_t key[32]);
+
 // Compass mounting yaw, in degrees, learned from GPS course while riding (see
 // aux_math::HeadingOffset). Persisted because the board does not move between
 // rides, so re-learning it every time would leave the compass wrong for the
 // first minutes of every ride. NAN when nothing has been learned yet.
+// Cycling map layers the rider wants drawn (MAP_LAYER_* bits, map_view.h).
+// All on by default. Applied at render time only — tiles keep everything.
+uint16_t mapLayers();
+void setMapLayers(uint16_t mask);
+
 float compassOffsetDeg();
 void setCompassOffsetDeg(float deg);
 

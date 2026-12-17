@@ -5,10 +5,11 @@
 //
 // Scope is text chat. The device joins a channel, sends and receives
 // TEXT_MESSAGE_APP packets, acknowledges direct messages, and learns names from
-// NODEINFO_APP so a sender shows up as "Alex" rather than "!a4c1380c". It does
+// NODEINFO_APP so a sender shows up as "Alex" rather than "!a4c1380c". It has a
+// Curve25519 key pair like any Meshtastic 2.5+ node, advertises the public half
+// in its NodeInfo, and sends and receives PKI-encrypted direct messages. It does
 // NOT rebroadcast other people's traffic (so it is a leaf on the mesh, not a
-// router), does not send position, and does not do PKI-encrypted direct
-// messages — see docs/meshtastic.md for what that means in practice.
+// router) — see docs/meshtastic.md for what that means in practice.
 //
 // One task owns the radio. Everything a second task may touch (the message ring,
 // the node table, the outbox) is behind a mutex and copied out, never handed out
@@ -31,6 +32,11 @@ enum TxStatus : uint8_t {
     TX_FAILED  = 3,
 };
 
+// Hops value for a packet whose sender did not stamp hop_start (Meshtastic
+// firmware before 2.3), so how far it travelled cannot be worked out. Sent to the
+// phone as is; the apps treat anything above 7 (the protocol's maximum) as unknown.
+constexpr uint8_t HOPS_UNKNOWN = 0xFF;
+
 struct Message {
     uint32_t id = 0;
     uint32_t from = 0;
@@ -42,7 +48,8 @@ struct Message {
     bool     outgoing = false;
     uint8_t  channel = 0;    // which channel it belongs to; 0 = primary
     uint8_t  status = TX_PENDING;
-    uint8_t  hops = 0;       // hops taken to reach us (0 = heard directly)
+    uint8_t  hops = 0;       // hops taken to reach us (0 = heard directly,
+                             // HOPS_UNKNOWN = sender too old to say)
     char     text[mesh::MAX_TEXT_LEN + 1] = {};
 };
 
@@ -54,7 +61,7 @@ struct Node {
     uint32_t lastHeardUtc = 0;
     int8_t   snr = 0;
     int8_t   rssi = 0;
-    uint8_t  hops = 0;
+    uint8_t  hops = 0;       // from its most recent packet; see HOPS_UNKNOWN
 
     // Where the node last said it was. Nodes broadcast POSITION_APP on their own
     // schedule, so plenty of neighbours are known without ever having one —
@@ -64,8 +71,15 @@ struct Node {
     double   longitude = 0;
     int32_t  altitudeM = 0;
     uint32_t positionMs = 0;    // millis() when it arrived, for staleness
+    uint8_t  positionChannel = 0;  // slot it came in on; 0 = the public channel
     uint8_t  satsInView = 0;
     uint8_t  precisionBits = 32;   // < 32 = the sender blurred it deliberately
+
+    // The node's Curve25519 public key from its NodeInfo. Without it a direct
+    // message to this node can only be channel-encrypted, which current
+    // Meshtastic firmware rejects ("legacy DM").
+    bool     hasPublicKey = false;
+    uint8_t  publicKey[32] = {};
 };
 
 struct Stats {
@@ -76,6 +90,9 @@ struct Stats {
     uint32_t tx = 0;
     uint32_t txFailed = 0;
     uint32_t acksRx = 0;
+    uint32_t pkiRx = 0;           // direct messages that arrived PKI-encrypted
+    uint32_t pkiFailed = 0;       // PKI packets for us that would not decrypt
+    uint32_t nodeInfoReplies = 0; // NodeInfo requests answered
 };
 
 // Sets up the node identity and message storage, and brings the radio up if mesh
@@ -93,6 +110,10 @@ bool enabled();
 void setEnabled(bool on);
 
 uint32_t nodeNum();
+
+// Our Curve25519 public key, as advertised in NodeInfo. False until the mesh
+// task has loaded or generated the key pair (within a moment of boot).
+bool publicKey(uint8_t out[32]);
 float frequencyMHz();
 const char* channelName();
 const char* longName();
@@ -208,6 +229,21 @@ bool nodeName(uint32_t num, char* out, size_t cap);
 
 int unreadCount();
 void markAllRead();
+
+// The latest text to arrive on a private channel, for the on-device popup.
+// Only private channels: the public one is strangers within radio range, and
+// popping every one of their messages over the ride screens would bury them.
+// seq counts these from boot, so a reader notices a new one by the number
+// changing; false (and seq 0) until the first arrives.
+struct Notice {
+    uint32_t seq = 0;
+    uint32_t ms = 0;             // millis() when it arrived
+    uint8_t  channel = 0;
+    char     channelName[16] = {};
+    char     from[40] = {};      // long name, else short name, else !xxxxxxxx
+    char     text[mesh::MAX_TEXT_LEN + 1] = {};
+};
+bool latestNotice(Notice& out);
 
 // True once (and cleared) when a message has arrived or a send changed state, so
 // the BLE server can push it to the phone without polling the whole list.

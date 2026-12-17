@@ -11,9 +11,7 @@ and an in-browser Web Serial firmware flasher (Chrome/Edge, no toolchain needed)
 Source in [`docs/`](docs/).
 
 The iOS app is on the [App Store](https://apps.apple.com/us/app/opentrailpaper/id6793646642).
-The Android app is a sideloadable APK that CI builds and signs for each `android-v*` tag:
-grab it from the [project site](https://raemondbw.github.io/OpenTrailPaper/app/OpenTrailPaper.apk)
-or from the `android-v*` entries on the [Releases page](https://github.com/RaemondBW/OpenTrailPaper/releases).
+The Android app is on [Google Play](https://play.google.com/store/apps/details?id=com.raemond.opentrailpaper).
 
 The board has everything onboard: ESP32-S3 (16 MB flash / 8 MB PSRAM, BLE 5),
 960×540 e-paper (driven in 540×960 portrait) with GT911 touch, GPS (u-blox
@@ -176,7 +174,8 @@ remaining), framed **route**, **map-tile**, **log** and **OTA** transfers, and a
   (L76K/CASIC and u-blox M10Q autodetected; warm-start seeded with the
   last-known position, and optionally the phone's location as a fallback).
 - **BLE sensors** — heart rate, cycling power (incl. cadence from crank data),
-  speed/cadence. Pair from the Sensors screen; pairings persist in flash.
+  speed/cadence. Pair from the device's Paired Devices screen or the app's
+  Sensors screen; pairings persist in flash.
 - **Varia radar** — pair a BLE radar from Sensors and add a vertical traffic tile
   in either companion's dashboard editor. See [compatibility and setup](docs/varia-radar.md).
 - **Ride recording** — 1 Hz FIT files on the SD card (`/rides/*.fit`),
@@ -452,6 +451,18 @@ over Web Serial in Chrome/Edge. You still need to enter download mode by hand
 there (BOOT + RESET, or send `bootloader` from a serial console first), but it
 resets into the new firmware on its own when the flash finishes.
 
+### Firmware releases
+
+CI publishes two channels from `main`, and the apps (Settings > Firmware) and
+the site's flasher let the rider pick one:
+
+- **Stable**: one release per `FIRMWARE_VERSION`. To release, bump it in
+  `src/config.h` and finish that version's section of `CHANGELOG.md` (its
+  release notes) in the same push. Later pushes leave the release alone.
+- **Nightly**: the `nightly` prerelease, rebuilt by every other push to `main`
+  as `v1.23-nightly.<commit>`. Its notes are the changelog's newest section
+  while that version is still unreleased.
+
 ### iOS companion
 
 Requires Xcode 16+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen)
@@ -539,9 +550,14 @@ keeps GPS running while allowing CPU light sleep between received bursts and
 while phone and established cycling-sensor links are connected. It uses the
 pinned PM-enabled IDF 4.4.6 framework, a retained main crystal, fixed 240 MHz CPU
 frequency, and a GPIO RX wake guard. Lean L76K output, UART task notifications,
-and a 10 ms receive guard reduce wake time. The UART event task has a 4096-byte
-stack; sensor timeouts or stale data trigger a conservative per-boot fallback.
-USB activity and other active work can still prevent sleep.
+and a 10 ms receive guard reduce wake time. The GPS link runs at 115200 baud:
+the L76K keeps its baud on its backup supply, so boot probes 115200 first,
+then 9600 and the other `$PCAS01` rates; a module found elsewhere is switched
+with `$PCAS01,5` and saved with `$PCAS00` (`[gps] CASIC/L76K found @<baud>,
+moved to 115200` in the boot log).
+The UART event task has a 4096-byte stack; sensor timeouts or stale data
+trigger a conservative per-boot fallback. USB activity and other active work
+can still prevent sleep.
 
 For a local build, install the framework and apply the pinned PM overlay first:
 

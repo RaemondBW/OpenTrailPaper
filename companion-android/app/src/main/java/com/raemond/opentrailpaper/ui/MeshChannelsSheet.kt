@@ -14,15 +14,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,6 +72,7 @@ fun MeshChannelsSheet(
     var error by remember { mutableStateOf<String?>(null) }
     var joined by remember { mutableStateOf<String?>(null) }
     var confirmForget by remember { mutableStateOf<MeshChannel?>(null) }
+    var matchRadio by remember { mutableStateOf<RadioMatch?>(null) }
 
     fun create() {
         val slot = ble.firstFreeMeshChannel ?: return
@@ -94,9 +94,17 @@ fun MeshChannelsSheet(
         sharing = MeshChannel(slot, name, hash = 0, psk = key, sharesLocation = false)
     }
 
+    fun join(name: String, psk: ByteArray) {
+        val slot = ble.firstFreeMeshChannel ?: return
+        ble.setMeshPrivateChannel(slot, name, psk)
+        onSelect(slot)
+        joined = name
+    }
+
     fun scanned(text: String) {
         scanning = false
-        val first = MeshChannelUrl.parse(text).firstOrNull()
+        val invite = MeshChannelUrl.parseInvite(text)
+        val first = invite.channels.firstOrNull()
         if (first == null) {
             error = "That code is not a Meshtastic channel."
             return
@@ -105,19 +113,19 @@ fun MeshChannelsSheet(
             error = "That channel has no encryption key, so it would not be private."
             return
         }
-        val slot = ble.firstFreeMeshChannel
-        if (slot == null) {
+        if (ble.firstFreeMeshChannel == null) {
             error = "All channel slots are in use. Forget one first."
             return
         }
-        // Imported as a PRIVATE channel, never as the primary: the primary sets
-        // the frequency, and taking someone else's would move this device off the
-        // mesh it is on. A shared channel works because both ends keep their own
-        // primary and add this one alongside it.
+        // Imported as a PRIVATE channel, never as the primary: this device keeps
+        // its own primary and adds this one alongside it. What the primary
+        // decided — the speed and the frequency — comes from the code's radio
+        // settings instead, and only with the rider's say-so, since matching
+        // them moves this device off the mesh it is on.
         val name = first.name.ifEmpty { "Shared" }
-        ble.setMeshPrivateChannel(slot, name, first.psk)
-        onSelect(slot)
-        joined = name
+        val match = invite.radio?.let { radioMatch(ble, it) }
+        if (match == null || match.changes.isEmpty()) join(name, first.psk)
+        else matchRadio = match.copy(name = name, psk = first.psk)
     }
 
     FullScreenSheet(title = "Channels", onDismiss = onDismiss) {
@@ -201,9 +209,9 @@ fun MeshChannelsSheet(
                         color = Palette.muted,
                     )
                     Text(
-                        "Both people must also be on the same public channel — that " +
-                            "is what sets the frequency you are both listening on. If " +
-                            "a code does not work, check you are both on " +
+                        "Both people must also be on the same speed and frequency " +
+                            "slot. A code carries this device's, and scanning one " +
+                            "offers to switch to match. You are on " +
                             "${ble.meshState.channel}.",
                         style = barlow(14.sp),
                         color = Palette.muted,
@@ -214,7 +222,37 @@ fun MeshChannelsSheet(
         }
     }
 
-    sharing?.let { c -> MeshShareSheet(c) { sharing = null } }
+    sharing?.let { c -> MeshShareSheet(c, sharedRadio(ble)) { sharing = null } }
+
+    matchRadio?.let { m ->
+        AlertDialog(
+            onDismissRequest = { matchRadio = null },
+            title = { Text("Switch radio to match?") },
+            text = {
+                Text(
+                    "This channel's code is set up for a different radio:\n\n" +
+                        m.changes.joinToString("\n") +
+                        "\n\nDevices on a different speed or slot cannot hear each " +
+                        "other at all. Switching also moves you off the public mesh " +
+                        "you are on now.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    matchRadio = null
+                    m.apply(ble)
+                    join(m.name, m.psk)
+                }) { Text("Switch and join") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    matchRadio = null
+                    join(m.name, m.psk)
+                }) { Text("Join only") }
+            },
+            containerColor = Palette.surface,
+        )
+    }
 
     if (scanning) {
         FullScreenSheet(
@@ -316,28 +354,11 @@ private fun ChannelCard(
             color = Palette.muted,
         )
         Spacer(Modifier.size(8.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Share my location here", style = barlow(15.sp), color = Palette.ink)
-                Text(
-                    if (channel.isPrimary) {
-                        "This channel is public — everyone in radio range could read it"
-                    } else {
-                        "Only people holding this channel's key can read it"
-                    },
-                    style = barlow(12.sp),
-                    color = if (channel.isPrimary) Palette.accent else Palette.muted,
-                )
-            }
-            Switch(
-                checked = channel.sharesLocation,
-                onCheckedChange = onShareLocation,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Palette.accentInk,
-                    checkedTrackColor = Palette.accent,
-                ),
-            )
-        }
+        MeshShareLocationToggle(
+            channel = channel,
+            title = "Share my location here",
+            onCheckedChange = onShareLocation,
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = onRead) {
                 Text("Read this one", style = condensed(17.sp, FontWeight.SemiBold),
@@ -364,11 +385,11 @@ private fun ChannelCard(
  * into a message is often easier than getting two phones in front of each other.
  */
 @Composable
-private fun MeshShareSheet(channel: MeshChannel, onDismiss: () -> Unit) {
+private fun MeshShareSheet(channel: MeshChannel, radio: MeshChannelUrl.Radio?, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val shareUrl = remember(channel) {
-        MeshChannelUrl.url(channel.name, channel.psk)
+    val shareUrl = remember(channel, radio) {
+        MeshChannelUrl.url(channel.name, channel.psk, radio)
     }
     val qr = remember(shareUrl) { MeshChannelUrl.qrBitmap(shareUrl) }
 
@@ -390,11 +411,19 @@ private fun MeshShareSheet(channel: MeshChannel, onDismiss: () -> Unit) {
                         .widthIn(max = 280.dp)
                         .fillMaxWidth()
                         .aspectRatio(1f)
-                        .background(Color.White, RoundedCornerShape(18.dp))
+                        .background(Color.White)
                         .padding(16.dp),
                 )
             }
             Text(channel.displayName, style = TypeScale.title, color = Palette.ink)
+            radio?.let { r ->
+                Text(
+                    listOfNotNull(r.preset, r.region, r.slot.takeIf { it > 0 }?.let { "slot $it" })
+                        .joinToString(" · "),
+                    style = barlow(14.sp, FontWeight.SemiBold),
+                    color = Palette.ink,
+                )
+            }
             Text(
                 "Anyone who scans this joins the channel and can read its messages. " +
                     "It works in the official Meshtastic app too.",
@@ -433,5 +462,150 @@ private fun MeshShareSheet(channel: MeshChannel, onDismiss: () -> Unit) {
             )
             Spacer(Modifier.size(8.dp))
         }
+    }
+}
+
+/**
+ * This device's radio, as an invite carries it: the preset and region by name
+ * and the slot it is actually on. Null until the presets have streamed in, and
+ * then the invite goes out with the channel alone, as it always used to.
+ */
+private fun sharedRadio(ble: BleManager): MeshChannelUrl.Radio? {
+    val st = ble.meshState
+    val preset = ble.meshPresets.firstOrNull { it.index == st.presetIndex } ?: return null
+    val region = st.regionIndex?.let { i -> ble.meshRegions.firstOrNull { it.index == i } }
+    return MeshChannelUrl.Radio(preset.name, region?.name, st.activeSlot ?: 0)
+}
+
+/** What scanning a code would change on this device's radio, and how to do it. */
+private data class RadioMatch(
+    val changes: List<String>,
+    val preset: Int?,
+    val region: Int?,
+    val slot: Int?,
+    val name: String = "",
+    val psk: ByteArray = ByteArray(0),
+) {
+    fun apply(ble: BleManager) {
+        // Preset and region first: they decide the band the slot is cut from.
+        preset?.let(ble::setMeshPreset)
+        region?.let(ble::setMeshRegion)
+        slot?.let(ble::setMeshFreqSlot)
+    }
+}
+
+private fun radioMatch(ble: BleManager, want: MeshChannelUrl.Radio): RadioMatch {
+    val st = ble.meshState
+    val changes = ArrayList<String>()
+    val curPreset = ble.meshPresets.firstOrNull { it.index == st.presetIndex }
+    val curRegion = st.regionIndex?.let { i -> ble.meshRegions.firstOrNull { it.index == i } }
+
+    var preset: Int? = null
+    var newPreset = curPreset
+    if (want.preset != null && curPreset != null && !want.preset.equals(curPreset.name, true)) {
+        val p = ble.meshPresets.firstOrNull { it.name.equals(want.preset, true) }
+        if (p == null) {
+            changes += "Speed: ${want.preset} (this device can't use it — staying on ${curPreset.name})"
+        } else {
+            changes += "Speed: ${curPreset.name} → ${p.name}"
+            preset = p.index
+            newPreset = p
+        }
+    }
+
+    var region: Int? = null
+    var newRegion = curRegion
+    if (want.region != null && curRegion != null && !want.region.equals(curRegion.name, true)) {
+        val r = ble.meshRegions.firstOrNull { it.name.equals(want.region, true) }
+        if (r == null) {
+            changes += "Region: ${want.region} (this device can't use it — staying on ${curRegion.name})"
+        } else {
+            changes += "Region: ${curRegion.name} → ${r.name}"
+            region = r.index
+            newRegion = r
+        }
+    }
+
+    // The slot this device will be on once preset and region match, left
+    // automatic where that already is the code's slot, so it keeps following
+    // the preset as a stock node does.
+    var slot: Int? = null
+    if (want.slot > 0 && newPreset != null && newRegion != null) {
+        val primary = if (st.channelFollowsPreset) newPreset.name else st.channel
+        val auto = MeshChannelUrl.automaticSlot(
+            primary, newPreset.bandwidthKhz,
+            newRegion.startHz / 1e6, newRegion.endHz / 1e6, newRegion.spacingHz / 1e6,
+        )
+        val pinned = st.slotOverride ?: 0
+        val target = if (want.slot == auto) 0 else want.slot
+        // An older firmware can't pin a slot: it gets the preset's automatic one.
+        if (st.slotOverride != null && target != pinned) slot = target
+        val now = st.activeSlot ?: (if (pinned == 0) auto else pinned)
+        if (now != want.slot) changes += "Slot: $now → ${want.slot}"
+    }
+    return RadioMatch(changes, preset, region, slot)
+}
+
+/** What the device does with a shared position (src/config.h MESH_POS_*): one as
+ *  soon as there is a fix, then no more often than every 10 minutes and only after
+ *  moving 100 m, plus an hourly re-send while parked. */
+internal const val SHARE_LOCATION_CADENCE =
+    "Sent once you have a GPS fix, then every 10 min while you move and hourly when stopped"
+internal const val SHARE_LOCATION_KEY_HOLDERS = "Only people with this channel's key see it"
+internal const val SHARE_LOCATION_PUBLIC =
+    "This channel is public — everyone in radio range could read it"
+
+/** The line under the switch: a warning on the public channel, otherwise who can
+ *  see it (off) or how often it goes out (on). */
+internal fun shareLocationCaption(channel: MeshChannel): String = when {
+    channel.isPrimary -> SHARE_LOCATION_PUBLIC
+    channel.sharesLocation -> SHARE_LOCATION_CADENCE
+    else -> SHARE_LOCATION_KEY_HOLDERS
+}
+
+/** Whether a conversation gets the switch at its top: only a private channel's
+ *  whole-channel thread. Not the public channel (that deserves the Channels
+ *  sheet's warning) and not a direct thread (positions go to the channel). */
+internal fun showsShareLocationInThread(channel: MeshChannel?, direct: Boolean): Boolean =
+    !direct && channel != null && !channel.isPrimary && channel.isPrivate
+
+/**
+ * The per-channel "share my location" switch. One composable for both places it
+ * appears — the channel's card in the Channels sheet and the top of a private
+ * channel's conversation — so the two cannot disagree. The state comes from the
+ * live channel the device reported, not held here, so flipping it in one place
+ * shows in the other.
+ */
+@Composable
+internal fun MeshShareLocationToggle(
+    channel: MeshChannel,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    title: String = "Share my location",
+    showIcon: Boolean = false,
+) {
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (showIcon) {
+            Icon(
+                if (channel.sharesLocation) Icons.Filled.LocationOn else Icons.Outlined.LocationOn,
+                contentDescription = null,
+                tint = if (channel.sharesLocation) Palette.accent else Palette.muted,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.size(8.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, style = barlow(15.sp), color = Palette.ink)
+            Text(
+                shareLocationCaption(channel),
+                style = barlow(12.sp),
+                color = if (channel.isPrimary) Palette.accent else Palette.muted,
+            )
+        }
+        Spacer(Modifier.size(8.dp))
+        EinkSwitch(
+            checked = channel.sharesLocation,
+            onCheckedChange = onCheckedChange,
+        )
     }
 }

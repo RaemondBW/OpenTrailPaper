@@ -14,6 +14,31 @@ H3 — hexagonal hierarchical geospatial indexing system
   Licensed under the Apache License, Version 2.0
   https://github.com/uber/h3
 
+intervals.icu icon
+  companion-ios/Sources/Assets.xcassets/logo-intervals.imageset/
+  companion-android/app/src/main/res/drawable/logo_intervals.xml
+  Icons by selfh.st/icons (CC BY 4.0)
+  https://selfh.st/icons/  https://creativecommons.org/licenses/by/4.0/
+
+Anton (typeface)
+  companion-ios/Sources/Fonts/Anton-Regular.ttf
+  companion-android/app/src/main/res/font/anton.ttf
+  Copyright 2020 The Anton Project Authors (https://github.com/googlefonts/AntonFont.git)
+  Licensed under the SIL Open Font License, Version 1.1
+  (companion-ios/Sources/Fonts/Anton-OFL.txt, shipped in the Android app as
+  assets/licenses/Anton-OFL.txt; https://openfontlicense.org)
+
+Barlow and Barlow Condensed (typefaces)
+  companion-ios/Sources/Fonts/Barlow-*.ttf, BarlowCondensed-*.ttf
+  companion-android/app/src/main/res/font/barlow*.ttf
+  Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow)
+  Licensed under the SIL Open Font License, Version 1.1
+  (companion-ios/Sources/Fonts/Barlow-OFL.txt, shipped in the Android app as
+  assets/licenses/Barlow-OFL.txt; https://openfontlicense.org)
+
+Service logos (Strava, Ride with GPS, intervals.icu) are trademarks of their
+owners, shown only to label uploads to those services.
+
 --------------------------------------------------------------------------------
 Third-party components fetched at build time (not included in this repository)
 --------------------------------------------------------------------------------

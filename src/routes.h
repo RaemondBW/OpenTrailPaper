@@ -14,7 +14,7 @@ constexpr int MAX_NAME = 32;
 
 bool begin();  // ensures /routes exists (needs SD mounted)
 
-// Lists .gpx files, newest-name-first. Returns count.
+// Lists the .gpx files in /routes, in directory order. Returns count.
 int list(char names[][MAX_NAME], int maxNames);
 
 bool load(const char* filename);  // parse /routes/<filename> from SD
@@ -37,6 +37,7 @@ float remainingKm();
 // Maneuvers (turn cues) are uploaded alongside the route geometry. The
 // device prompts to start navigation, then shows the next turn.
 constexpr int MANEUVER_TEXT = 48;
+constexpr int MAX_MANEUVERS = 128;   // addManeuver ignores any past this
 
 void clearManeuvers();
 void addManeuver(double lat, double lon, const char* instruction);

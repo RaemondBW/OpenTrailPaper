@@ -12,7 +12,7 @@ struct SensorsView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     HStack {
-                        Text("Sensors").font(TypeScale.screenTitle).foregroundStyle(Palette.ink)
+                        Text("SENSORS").font(TypeScale.screenTitle).foregroundStyle(Palette.ink)
                         Spacer()
                         if ble.scanningSensors { ProgressView().padding(.trailing, 2) }
                     }
@@ -57,15 +57,15 @@ struct SensorsView: View {
                         .font(BarlowFont.condensed(20, .semibold))
                         .frame(maxWidth: .infinity).padding(.vertical, 15)
                         .background(Palette.surface).foregroundStyle(Palette.accent)
-                        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous)
-                            .strokeBorder(Palette.hairline, lineWidth: 1))
+                        .clipShape(Rectangle())
+                        .overlay(Rectangle()
+                            .strokeBorder(Palette.ink, lineWidth: 2))
 
                         Button("Done") { dismiss() }
                             .font(BarlowFont.condensed(20, .semibold))
                             .frame(maxWidth: .infinity).padding(.vertical, 15)
                             .background(Palette.accent).foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                            .clipShape(Rectangle())
                     }
                     .padding(16).background(Palette.paper)
                 }
@@ -123,6 +123,7 @@ struct SensorsView: View {
         if mask & 1 != 0 { return "heart.fill" }
         if mask & 2 != 0 { return "bolt.fill" }
         if mask & 4 != 0 { return "arrow.triangle.2.circlepath" }
+        if mask & 16 != 0 { return "speedometer" }
         return "dot.radiowaves.left.and.right"
     }
 }

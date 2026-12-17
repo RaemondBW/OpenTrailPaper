@@ -227,7 +227,7 @@ void flushToSD() {
         pending.append(boot, bootLen);
         bootReplayDone = true;
     }
-    if (!SD.exists(LOG_DIR)) SD.mkdir(LOG_DIR);
+    if (!sdExists(LOG_DIR)) SD.mkdir(LOG_DIR);
     computeLogPath(activePath, sizeof(activePath));
     File f = SD.open(activePath, FILE_APPEND);
     bool failed = !f;

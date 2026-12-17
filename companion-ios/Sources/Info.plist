@@ -29,6 +29,8 @@
 			</array>
 		</dict>
 	</array>
+	<key>OTPTileBaseURL</key>
+	<string>$(OTP_TILE_BASE_URL)</string>
 	<key>SyncServiceURL</key>
 	<string>$(OTP_SYNC_SERVICE_URL)</string>
 	<key>FirebaseAppID</key>
@@ -43,8 +45,12 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>Sends the cover of the song playing in the Music app to your OpenTrailPaper's music page.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Connects to your OpenTrailPaper to sync routes and settings.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Scans a Meshtastic channel QR code so you can join someone's private mesh channel. The camera is only used while that scanner is open.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
@@ -57,6 +63,8 @@
 		<string>Barlow-Regular.ttf</string>
 		<string>Barlow-Medium.ttf</string>
 		<string>Barlow-SemiBold.ttf</string>
+		<string>Barlow-Bold.ttf</string>
+		<string>Anton-Regular.ttf</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>
@@ -65,6 +73,8 @@
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<key>UIUserInterfaceStyle</key>
+	<string>Light</string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

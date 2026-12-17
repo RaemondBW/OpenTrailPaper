@@ -1,5 +1,6 @@
 package com.raemond.opentrailpaper.ui
 
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
@@ -16,14 +17,13 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -53,22 +53,21 @@ import com.raemond.opentrailpaper.data.BoundingBox
 import com.raemond.opentrailpaper.data.LatLon
 import com.raemond.opentrailpaper.map.EInkTileStore
 import com.raemond.opentrailpaper.map.H3Tiles
-import com.raemond.opentrailpaper.map.MapBuilder
 import com.raemond.opentrailpaper.map.MapTile
 import com.raemond.opentrailpaper.map.OutlineHex
+import com.raemond.opentrailpaper.map.PoiCache
+import com.raemond.opentrailpaper.map.PrebuiltTiles
+import com.raemond.opentrailpaper.map.CdnVersions
 import com.raemond.opentrailpaper.map.SelectionHex
-import com.raemond.opentrailpaper.map.TileCache
+import com.raemond.opentrailpaper.map.MapDownloadProgress
+import com.raemond.opentrailpaper.map.runMapDownload
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
@@ -164,13 +163,21 @@ fun MapsSheet(
     // download has reached. Areas already downloaded are NOT in here — they
     // already show as coverage hexagons, which says "you have this" better than a
     // selection tint would.
-    val selectionHexes = remember(tiles, ble.deviceTileIds, converted, excluded) {
-        tiles.filter { it.id !in ble.deviceTileIds }.map { t ->
+    // Every selected hex, coloured by what a download would do with it — the
+    // same states the coverage uses, drawn heavier: new (accent), update (ochre,
+    // hatched), current (green). Tapping still skips/keeps new hexes.
+    val cdnRevision = CdnVersions.revision
+    // The CDN versions of the selection (cached for an hour; a no-op once known).
+    LaunchedEffect(tiles) { CdnVersions.load(tiles.map { it.id }) }
+    val selectionHexes = remember(tiles, ble.deviceTileIds, ble.deviceSupportsPois, converted, excluded, cdnRevision) {
+        tiles.map { t ->
             SelectionHex(
                 t.id,
                 t.hexagon,
                 when {
                     t.id in converted -> SelectionHex.Kind.DONE
+                    ble.tileIsCurrent(t.id) ->
+                        if (ble.tileNeedsUpdate(t.id)) SelectionHex.Kind.UPDATE else SelectionHex.Kind.CURRENT
                     t.id in excluded -> SelectionHex.Kind.EXCLUDED
                     else -> SelectionHex.Kind.PENDING
                 },
@@ -179,20 +186,66 @@ fun MapsSheet(
     }
 
     // Tiles that will actually be sent: not already on the device and not tapped
-    // out by the user.
+    // out by the user. Tiles on the device are only rebuilt when the rider asks
+    // (Redownload).
     val newTiles = remember(tiles, ble.deviceTileIds, excluded) {
-        tiles.filter { it.id !in ble.deviceTileIds && it.id !in excluded }
+        tiles.filter { !ble.tileIsCurrent(it.id) && it.id !in excluded }
     }
-    val onDeviceCount = tiles.count { it.id in ble.deviceTileIds }
+    // Tiles whose cycling POIs go to the device: new ones, plus tiles already
+    // there with no POIs or POIs older than PoiCache.MAX_AGE_MS. Empty for
+    // firmware without POI support.
+    val poiTiles = remember(tiles, ble.devicePoiIds, ble.deviceSupportsPois, excluded, cdnRevision) {
+        tiles.filter { it.id !in excluded && ble.poiNeedsSend(it.id) }
+    }
+    val poiOnlyCount = poiTiles.count { t -> newTiles.none { it.id == t.id } }
+    val onDeviceTiles = remember(tiles, ble.deviceTileIds) { tiles.filter { ble.tileIsCurrent(it.id) } }
+    val onDeviceCount = onDeviceTiles.size
+    // On the device but (as far as this phone knows) from before the
+    // bike-route data — the hint under the Redownload button.
+    val updateCount = remember(onDeviceTiles, ble.deviceSupportsPois, cdnRevision) {
+        onDeviceTiles.count { ble.tileNeedsUpdate(it.id) }
+    }
+    // Updates known from the CDN index (a different hash than the device's).
+    val newerDataCount = remember(onDeviceTiles, cdnRevision) {
+        onDeviceTiles.count { ble.tileVersionState(it.id) == PrebuiltTiles.VersionState.UPDATE }
+    }
+    // On-device hexes a Redownload would send: all but those whose tile (and, on
+    // firmware with POIs, .poi) is the CDN's current version. Hexes the CDN does
+    // not have are rebuilt from Overpass as before.
+    val redownloadCount = remember(onDeviceTiles, ble.deviceSupportsPois, ble.devicePoiIds, cdnRevision) {
+        onDeviceTiles.count {
+            ble.tileVersionState(it.id) != PrebuiltTiles.VersionState.CURRENT ||
+                (ble.deviceSupportsPois && ble.poiVersionState(it.id) != PrebuiltTiles.VersionState.CURRENT)
+        }
+    }
+    // "Map data from Oct 6": the OSM snapshot of the CDN's tiles for the selection.
+    val dataDateText = remember(tiles, cdnRevision) {
+        CdnVersions.dataDate(tiles.map { it.id })?.let {
+            "Map data from " + java.text.SimpleDateFormat(
+                android.text.format.DateFormat.getBestDateTimePattern(Locale.getDefault(), "MMMd"),
+                Locale.getDefault(),
+            ).format(java.util.Date(it))
+        }
+    }
+    var confirmRedownload by remember { mutableStateOf(false) }
+    // Redownload tapped with every selected hex already current.
+    var confirmUpToDate by remember { mutableStateOf(false) }
+    var showLayers by remember { mutableStateOf(false) }
 
     // Ask the store what to draw for the region now on screen. Coalesced along
     // with the device's tile list, which arrives tile-by-tile during an upload:
     // without this a large download rebuilds every overlay several times a second
     // and the page stutters badly once a few hundred hexes are on screen.
-    LaunchedEffect(region, EInkTileStore.version, ble.deviceTileIds) {
+    LaunchedEffect(region, EInkTileStore.version, ble.deviceTileIds, ble.devicePoiIds, ble.deviceSupportsPois, cdnRevision) {
         delay(250)
         val r = region ?: return@LaunchedEffect
-        outlines = EInkTileStore.visibleContent(r, ble.deviceTileIds)
+        val visible = EInkTileStore.visibleContent(r, ble.deviceTileIds)
+        outlines = visible.map {
+            if (it.synced) it.withState(ble.tileNeedsUpdate(it.id), ble.poiMark(it.id)) else it
+        }
+        // Look up the CDN versions of the device's hexes on screen; the revision
+        // bump redraws them (cached for an hour; a no-op once known).
+        scope.launch { CdnVersions.load(visible.filter { it.synced }.map { it.id }) }
 
         // Frame ALL the coverage — everything the phone holds plus everything the
         // device holds — the first time this screen has something to frame.
@@ -236,49 +289,55 @@ fun MapsSheet(
         status = "Canceled"
     }
 
-    fun startDownload() {
-        val missing = newTiles
-        if (missing.isEmpty()) return
+    /**
+     * [redownload]: the selected hexes the device already has, re-fetched and
+     * re-sent with their POIs — only those whose CDN hash differs from what the
+     * device has (or that the CDN does not have: rebuilt from Overpass as
+     * before). [force] re-sends every one (repairing a card). Otherwise: new
+     * hexes, plus POIs that are missing or changed.
+     */
+    fun startDownload(redownload: Boolean = false, force: Boolean = false) {
+        if (building || ble.tilesUploading) return   // one job at a time
+        val missing0 = if (redownload) onDeviceTiles else newTiles
+        val poiWork0 = when {
+            !redownload -> poiTiles
+            ble.deviceSupportsPois -> onDeviceTiles
+            else -> emptyList()
+        }
+        if (missing0.isEmpty() && poiWork0.isEmpty()) return
         building = true
         converted = emptySet()
         failedHexes = emptySet()
-        downloadTotal = missing.size
-        status = "Fetching map data…"
-        ble.startTileStream()            // begin sending as tiles are produced
+        downloadTotal = missing0.size + poiWork0.size
+        status = when {
+            redownload -> "Checking for newer map data…"
+            missing0.isEmpty() -> "Fetching cycling POIs…"
+            else -> "Fetching map data…"
+        }
+        val tileRecords = ble.tileRecords
+        val poiRecords = ble.poiRecords
+        val devicePois = ble.devicePoiIds
 
         job = scope.launch {
             try {
-                downloadTiles(
-                    missing = missing,
-                    onStatus = { status = it },
-                    onBuilt = { ids ->
-                        converted = converted + ids
-                        EInkTileStore.noteDownloaded(ids)
-                    },
-                    onFailed = { ids -> failedHexes = failedHexes + ids },
-                    enqueue = { ble.enqueueTiles(it) },
+                val result = runMapDownload(
+                    ble, missing0, poiWork0, redownload, force,
+                    tileRecords, poiRecords, devicePois,
+                    MapDownloadProgress(
+                        status = { status = it },
+                        total = { downloadTotal = it },
+                        built = { ids ->
+                            converted = converted + ids
+                            EInkTileStore.noteDownloaded(ids)
+                        },
+                        failed = { ids -> failedHexes = failedHexes + ids },
+                    ),
                 )
                 building = false
-                ble.finishTileStream()                     // let the queue drain
-                // The cache has a size ceiling and this is the only thing that
-                // grows it, so this is where it gets enforced.
-                TileCache.trim()
-                status = when {
-                    failedHexes.isNotEmpty() ->
-                        "${failedHexes.size} hex${if (failedHexes.size == 1) "" else "es"} had " +
-                            "no map data — tap Select area and retry them."
-
-                    converted.isEmpty() -> "No roads found in that area."
-                    else -> null
-                }
+                status = result
             } catch (_: CancellationException) {
                 building = false
-                ble.cancelTileUpload()
                 status = "Canceled"
-            } catch (e: Exception) {
-                building = false
-                ble.finishTileStream()                     // send whatever built first
-                status = e.message ?: "Map download failed"
             }
         }
     }
@@ -297,7 +356,7 @@ fun MapsSheet(
                 onTap = { c ->
                     if (box != null && !drawMode) {
                         val id = H3Tiles.idAt(c)
-                        if (id != null && tiles.any { it.id == id } && id !in ble.deviceTileIds) {
+                        if (id != null && tiles.any { it.id == id } && !ble.tileIsCurrent(id)) {
                             excluded = if (id in excluded) excluded - id else excluded + id
                         }
                     }
@@ -380,6 +439,12 @@ fun MapsSheet(
             ) {
                 HeaderPill("Maps", filled = false) {}
                 Spacer(Modifier.weight(1f))
+                // The DEVICE's map layers (what the head unit draws), not this
+                // screen's. Hidden for firmware that cannot switch them.
+                if (ble.mapLayersSupported) {
+                    HeaderPill("Layers", filled = false) { showLayers = true }
+                    Spacer(Modifier.size(8.dp))
+                }
                 HeaderPill(
                     if (drawMode) "Cancel" else "Select area",
                     filled = drawMode,
@@ -396,6 +461,18 @@ fun MapsSheet(
                 HeaderPill("Done", filled = false, onClick = onDismiss)
             }
 
+            // Key to the hex colours, once there is something to explain.
+            if (outlines.isNotEmpty() || box != null) {
+                Legend(
+                    showNew = box != null,
+                    showPois = ble.deviceSupportsPois,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(start = 16.dp, top = 64.dp),
+                )
+            }
+
             // A floating "modal" card at the bottom. Progress states show a
             // spinner + live hex counts; idle/selection states show the controls.
             //
@@ -409,37 +486,102 @@ fun MapsSheet(
                     .onSizeChanged { cardHeightPx = it.height }
                     .padding(horizontal = 16.dp, vertical = 10.dp),
             ) {
-                when {
-                    building || ble.tilesUploading -> StreamCard(
-                        building = building,
-                        buildStatus = status,
-                        tileMessage = ble.tileMessage,
-                        sent = ble.tilesDone,
-                        total = max(max(ble.tilesTotal, downloadTotal), 1),
-                        built = converted.size,
-                        onCancel = { cancelDownload() },
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (ble.sdCardBlocksMaps) SdCardNotice(ble.status.sdCard)
+                    when {
+                        building || ble.tilesUploading -> StreamCard(
+                            building = building,
+                            buildStatus = status,
+                            tileMessage = ble.tileMessage,
+                            sent = ble.tilesDone,
+                            total = max(max(ble.tilesTotal, downloadTotal), 1),
+                            built = converted.size,
+                            onCancel = { cancelDownload() },
+                        )
 
-                    box != null -> SelectionCard(
-                        box = box!!,
-                        newCount = newTiles.size,
-                        onDeviceCount = onDeviceCount,
-                        skipped = excluded.count { id -> tiles.any { it.id == id } },
-                        canSend = ble.canUploadMap,
-                        status = status,
-                        onDownload = { startDownload() },
-                        onClear = {
-                            box = null
-                            tiles = emptyList()
-                            excluded = emptySet()
-                            converted = emptySet()
-                        },
-                    )
+                        box != null -> SelectionCard(
+                            box = box!!,
+                            newCount = newTiles.size,
+                            poiOnlyCount = poiOnlyCount,
+                            onDeviceCount = onDeviceCount,
+                            updateCount = updateCount,
+                            newerDataCount = newerDataCount,
+                            redownloadCount = redownloadCount,
+                            dataDateText = dataDateText,
+                            onRedownload = {
+                                when {
+                                    redownloadCount == 0 -> confirmUpToDate = true
+                                    redownloadCount > REDOWNLOAD_CONFIRM_OVER -> confirmRedownload = true
+                                    else -> startDownload(redownload = true)
+                                }
+                            },
+                            skipped = excluded.count { id -> tiles.any { it.id == id } },
+                            canSend = ble.canUploadMap && !ble.sdCardBlocksMaps,
+                            needsCard = ble.canUploadMap && ble.sdCardBlocksMaps,
+                            status = status,
+                            onDownload = { startDownload() },
+                            onClear = {
+                                box = null
+                                tiles = emptyList()
+                                excluded = emptySet()
+                                converted = emptySet()
+                            },
+                        )
 
-                    else -> HintCard(drawMode, ble.deviceTileIds.size)
+                        else -> HintCard(drawMode, ble.deviceTileIds.size)
+                    }
                 }
             }
         }
+    }
+
+    if (showLayers) {
+        DeviceMapLayersDialog(ble) { showLayers = false }
+    }
+
+    if (confirmRedownload) {
+        AlertDialog(
+            onDismissRequest = { confirmRedownload = false },
+            title = { Text("Redownload $redownloadCount hexes?") },
+            text = {
+                Text(
+                    "Hexes with newer map data are fetched and sent to the device again, with " +
+                        "bike routes and water stops. Hexes that are already current are skipped. " +
+                        "This takes a while and uses data.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRedownload = false
+                    startDownload(redownload = true)
+                }) { Text("Redownload") }
+            },
+            dismissButton = { TextButton(onClick = { confirmRedownload = false }) { Text("Cancel") } },
+            containerColor = Palette.surface,
+        )
+    }
+
+    // Nothing newer to fetch. Re-sending the same bytes only helps a damaged
+    // card, so it is offered but not the default.
+    if (confirmUpToDate) {
+        AlertDialog(
+            onDismissRequest = { confirmUpToDate = false },
+            title = { Text("All $onDeviceCount hexes are up to date") },
+            text = {
+                Text(
+                    "The device already has the newest published map data for each. " +
+                        "Re-send only to repair a damaged card.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUpToDate = false
+                    startDownload(redownload = true, force = true)
+                }) { Text("Re-send anyway") }
+            },
+            dismissButton = { TextButton(onClick = { confirmUpToDate = false }) { Text("OK") } },
+            containerColor = Palette.surface,
+        )
     }
 
     inspected?.let { (id, onDevice) ->
@@ -447,6 +589,57 @@ fun MapsSheet(
             clipboard.setText(AnnotatedString(id))
         }) { inspected = null }
     }
+}
+
+/**
+ * The switches for what the DEVICE's map draws — bike-route bands, cycleways
+ * and lanes, and each POI type. Applied as soon as they change when the device
+ * is connected; otherwise shown as last known and sent on reconnect.
+ */
+@Composable
+private fun DeviceMapLayersDialog(ble: BleManager, onDismiss: () -> Unit) {
+    val rows = listOf(
+        Triple(0x01, "Bike routes", "Grey bands along signed bike routes"),
+        Triple(0x02, "Cycleways & bike lanes", "Dashed cycleways, dotted lane edges"),
+        Triple(0x04, "Drinking water", "Water drop icons"),
+        Triple(0x08, "Toilets", "Restroom icons"),
+        Triple(0x10, "Repair stations", "Self-service repair stands"),
+        Triple(0x20, "Bike shops", "Bicycle shop icons"),
+        Triple(0x40, "Street names", "Names along the streets, zoomed all the way in"),
+    )
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Device map layers") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                for ((bit, title, detail) in rows) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(title, style = barlow(16.sp, FontWeight.SemiBold), color = Palette.ink)
+                            Text(detail, style = barlow(12.sp), color = Palette.muted)
+                        }
+                        EinkSwitch(
+                            checked = ble.mapLayers and bit != 0,
+                            onCheckedChange = { on ->
+                                ble.updateMapLayers(if (on) ble.mapLayers or bit else ble.mapLayers and bit.inv())
+                            },
+                        )
+                    }
+                }
+                Text(
+                    if (ble.canUploadMap) {
+                        "What the device's map shows. Layers only appear where the downloaded hexes include them."
+                    } else {
+                        "Not connected — showing the last known setting. Changes are sent the next time the device connects."
+                    },
+                    style = barlow(12.sp),
+                    color = Palette.muted,
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
+        containerColor = Palette.surface,
+    )
 }
 
 @Composable
@@ -458,153 +651,17 @@ private fun HeaderPill(label: String, filled: Boolean, onClick: () -> Unit) {
         modifier = Modifier
             .background(
                 if (filled) Palette.accent else Palette.surface,
-                RoundedCornerShape(50),
+                RectangleShape,
             )
-            .border(1.dp, Palette.hairline, RoundedCornerShape(50))
+            .border(Rule.border, Palette.hairline)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 9.dp),
     )
 }
 
-// MARK: the download pipeline
-
-/**
- * Fetch, build and stream every missing tile.
- *
- * Download, vectorization and the BLE send all run in parallel: a batch is
- * enqueued the moment it is built, so the link is busy while the next Overpass
- * request is in flight.
- */
-private suspend fun downloadTiles(
-    missing: List<MapTile>,
-    onStatus: (String?) -> Unit,
-    onBuilt: (List<String>) -> Unit,
-    onFailed: (List<String>) -> Unit,
-    enqueue: (List<Pair<String, ByteArray>>) -> Unit,
-) {
-    // Anything built before goes straight out — no Overpass, no elevation fetch,
-    // no re-encoding. This is what makes a retry after a dropped link cheap
-    // instead of a full rebuild.
-    val (cached, _) = TileCache.partition(missing.map { it.id })
-    if (cached.isNotEmpty()) {
-        onStatus("Reusing ${cached.size} cached tile${if (cached.size == 1) "" else "s"}…")
-        onBuilt(cached.map { it.first })
-        enqueue(cached)
-    }
-    val cachedIds = cached.map { it.first }.toSet()
-
-    // Group tiles into bounded OSM fetches (~0.08° ≈ 9 km) so each Overpass query
-    // stays light — big queries 504 on the busy public servers.
-    val batches = missing
-        .filter { it.id !in cachedIds }
-        .groupBy { t ->
-            val clat = (t.south + t.north) / 2
-            val clon = (t.west + t.east) / 2
-            "${floor(clat / 0.08).toInt()}_${floor(clon / 0.08).toInt()}"
-        }
-        .values.toList()
-    if (batches.isEmpty()) return
-
-    // ONE coastline fetch for the whole selection, padded well past it. Sea fill
-    // needs the COAST, and an ocean-only selection does not contain any — the
-    // batch bbox for hexes out in open water has no coastline in it, so no rings
-    // could be assembled and those tiles came out blank. Padding by ~0.35° (~35 km)
-    // reaches the shore from anywhere a rider would sensibly select, and is cheap
-    // because it is coastline-only.
-    val all = union(missing)
-    val pad = 0.35
-    onStatus("Fetching coastline…")
-    val coastChains = runCatching {
-        val coastOsm = MapBuilder.fetchCoastline(
-            all.south - pad, all.west - pad, all.north + pad, all.east + pad,
-        )
-        MapBuilder.coastlineChains(coastOsm)
-    }.getOrDefault(emptyList())
-
-    // Rings are assembled against the PADDED region, not each batch's bbox, so a
-    // batch sitting entirely offshore is still inside a ring and fills.
-    val seaRings = withContext(Dispatchers.Default) {
-        MapBuilder.regionSeaPolygons(
-            coastChains,
-            all.south - pad, all.west - pad, all.north + pad, all.east + pad,
-        )
-    }
-
-    for ((i, batch) in batches.withIndex()) {
-        if (i > 0) delay(1000)   // pace the servers
-        val n = batches.size
-        onStatus("Fetching area ${i + 1}/$n…")
-        val u = union(batch)
-        val osm = MapBuilder.fetchOsm(u.south, u.west, u.north, u.east) { m ->
-            onStatus("Fetching area ${i + 1}/$n — $m")
-        }
-
-        onStatus("Building tiles ${i + 1}/$n…")
-        val encoded = withContext(Dispatchers.Default) { MapBuilder.encodeTiles(osm, batch) }
-        // natural=water and park polygons for this region, resolved once and
-        // appended per tile as WTR2 / PRK2 sections (after any ELV1 block).
-        val waterWays = withContext(Dispatchers.Default) { MapBuilder.waterWays(osm) }
-        val parkWays = withContext(Dispatchers.Default) { MapBuilder.parkWays(osm) }
-
-        onStatus("Elevation ${i + 1}/$n…")
-        val produced = ArrayList<Pair<String, ByteArray>>(encoded.size)
-        for ((id, roads) in encoded) {
-            val tile = batch.first { it.id == id }
-            val out = ByteArrayOutputStream(roads.size + 4096)
-            out.write(roads)
-            // Bake a DEM elevation grid into each tile (best-effort) so the device
-            // has elevation without GPS altitude or the phone.
-            runCatching {
-                MapBuilder.fetchElevationGrid(tile.south, tile.west, tile.north, tile.east)
-            }.getOrNull()?.let { grid ->
-                MapBuilder.appendElevation(
-                    out, tile.south, tile.west, tile.north, tile.east,
-                    grid, MapBuilder.ELEVATION_GRID,
-                )
-            }
-            withContext(Dispatchers.Default) {
-                MapBuilder.appendWater(
-                    out, waterWays, seaRings,
-                    tile.south, tile.west, tile.north, tile.east,
-                )
-                MapBuilder.appendParks(
-                    out, parkWays, tile.south, tile.west, tile.north, tile.east,
-                )
-            }
-            val data = out.toByteArray()
-            // Decide emptiness only now, with water/parks/sea/elevation already
-            // appended — a hex can be pure water and still be worth storing.
-            if (MapBuilder.isEmpty(data, tile)) continue
-            produced.add(id to data)
-        }
-
-        // Mark ONLY what was actually produced. Marking every id in the batch
-        // would fill the map in as downloaded and report success while nothing
-        // had been sent or stored — a rider then finds a hole in their coverage
-        // with no clue which hex is missing, and it survives reboots because the
-        // tile genuinely is not on the card.
-        val producedIds = produced.map { it.first }.toSet()
-        onBuilt(producedIds.toList())
-        val missed = batch.map { it.id }.filter { it !in producedIds }
-        if (missed.isNotEmpty()) onFailed(missed)
-
-        // Cache BEFORE sending: if the link drops mid-transfer the expensive work
-        // survives and the retry is instant.
-        TileCache.store(produced)
-        enqueue(produced)             // send in parallel with the next fetch
-    }
-}
-
-/** Bounding box enclosing a set of tiles, padded slightly so roads at tile edges
- *  are present in the fetch. */
-private fun union(ts: List<MapTile>): BoundingBox {
-    var s = 90.0; var w = 180.0; var n = -90.0; var e = -180.0
-    for (t in ts) {
-        s = min(s, t.south); w = min(w, t.west); n = max(n, t.north); e = max(e, t.east)
-    }
-    val pad = 0.003
-    return BoundingBox(s - pad, w - pad, n + pad, e + pad)
-}
+/** Hexes above this many ask before a Redownload: each one is an Overpass fetch,
+ *  an elevation fetch and a BLE transfer. */
+private const val REDOWNLOAD_CONFIRM_OVER = 20
 
 // MARK: bottom cards
 
@@ -613,8 +670,8 @@ private fun FloatingCard(content: @Composable androidx.compose.foundation.layout
     Column(
         Modifier
             .fillMaxWidth()
-            .background(Palette.surface, RoundedCornerShape(20.dp))
-            .border(1.dp, Palette.hairline, RoundedCornerShape(20.dp))
+            .background(Palette.surface)
+            .border(Rule.border, Palette.hairline)
             .padding(16.dp),
         content = content,
     )
@@ -635,7 +692,7 @@ private fun StreamCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            CircularProgressIndicator(Modifier.size(20.dp), color = Palette.accent)
+            BlockSpinner()
             Column(Modifier.weight(1f)) {
                 Text(
                     if (building) "Downloading maps" else "Sending to device",
@@ -654,14 +711,9 @@ private fun StreamCard(
             }
         }
         Spacer(Modifier.size(10.dp))
-        LinearProgressIndicator(
-            progress = { sent.toFloat() / total },
-            modifier = Modifier.fillMaxWidth(),
-            color = Palette.good,
-            trackColor = Palette.hairline,
-        )
+        BlockProgressBar(value = sent.toFloat() / total, modifier = Modifier.fillMaxWidth())
         Text(
-            "$sent of $total hexes sent" +
+            "$sent of $total sent" +
                 if (building && built > sent) " · $built built" else "",
             style = barlow(12.sp, FontWeight.SemiBold),
             color = Palette.good,
@@ -673,11 +725,18 @@ private fun StreamCard(
 private fun SelectionCard(
     box: BoundingBox,
     newCount: Int,
+    poiOnlyCount: Int,
     onDeviceCount: Int,
+    updateCount: Int,
+    newerDataCount: Int,
+    redownloadCount: Int,
+    dataDateText: String?,
     skipped: Int,
     canSend: Boolean,
+    needsCard: Boolean,
     status: String?,
     onDownload: () -> Unit,
+    onRedownload: () -> Unit,
     onClear: () -> Unit,
 ) {
     FloatingCard {
@@ -689,14 +748,21 @@ private fun SelectionCard(
                     style = barlow(15.sp, FontWeight.SemiBold),
                     color = Palette.ink,
                 )
+                dataDateText?.let { Text(it, style = barlow(11.sp), color = Palette.muted) }
             }
             IconButton(onClick = onClear) {
                 Icon(Icons.Filled.Cancel, contentDescription = "Clear", tint = Palette.muted)
             }
         }
+        // The same three states the map draws, in the same colours.
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            CountChip(newCount, "new", Palette.accent)
+            CountChip(updateCount, if (updateCount == 1) "update" else "updates", Palette.update)
+            CountChip(onDeviceCount - updateCount, "current", Palette.good)
+        }
         Text(
-            "$newCount to download · $onDeviceCount on device" +
-                if (skipped > 0) " · $skipped skipped" else "",
+            (if (poiOnlyCount > 0) "$poiOnlyCount need POIs" else "POIs up to date") +
+                (if (skipped > 0) " · $skipped skipped" else ""),
             style = barlow(12.sp),
             color = Palette.muted,
         )
@@ -705,20 +771,103 @@ private fun SelectionCard(
             style = barlow(11.sp),
             color = Palette.faint,
         )
+        if (updateCount > 0) {
+            // "3 hexes have newer data · 2 hexes were made before bike routes …"
+            val old = updateCount - newerDataCount
+            val parts = listOfNotNull(
+                if (newerDataCount > 0) "$newerDataCount hex${if (newerDataCount == 1) " has" else "es have"} newer data" else null,
+                if (old > 0) {
+                    "$old hex${if (old == 1) " was" else "es were"} made before bike routes & water stops, or over 90 days ago"
+                } else null,
+            )
+            Text(
+                parts.joinToString(" · ") + " — redownload to refresh.",
+                style = barlow(12.sp),
+                color = Palette.ink,
+            )
+        }
         Spacer(Modifier.size(10.dp))
         PrimaryButton(
             title = when {
+                needsCard -> "Device needs an SD card"
                 !canSend -> "Connect device to send"
-                newCount == 0 -> "Nothing to download"
-                else -> "Download $newCount hex${if (newCount == 1) "" else "es"}"
+                newCount > 0 -> "Download $newCount hex${if (newCount == 1) "" else "es"}"
+                poiOnlyCount > 0 -> "Send POIs for $poiOnlyCount hex${if (poiOnlyCount == 1) "" else "es"}"
+                else -> "Nothing to download"
             },
             icon = Icons.Filled.Download,
-            enabled = canSend && newCount > 0,
+            enabled = canSend && (newCount > 0 || poiOnlyCount > 0),
             onClick = onDownload,
         )
+        // Rebuild hexes the device already has from fresh map data — the rider's
+        // choice, never automatic: it costs a fetch and a transfer per hex.
+        // Offered on old firmware too (fresher roads), where it carries no POIs.
+        // Only hexes with newer data go out; when every one is current it says so
+        // and offers a forced re-send for repairs.
+        if (onDeviceCount > 0) {
+            Spacer(Modifier.size(8.dp))
+            val n = if (redownloadCount > 0) redownloadCount else onDeviceCount
+            SecondaryButton(
+                title = "Redownload $n hex${if (n == 1) "" else "es"}",
+                icon = Icons.Filled.Refresh,
+                enabled = canSend,
+                onClick = onRedownload,
+            )
+        }
         status?.let {
             Text(it, style = barlow(12.sp), color = Palette.accent)
         }
+    }
+}
+
+@Composable
+private fun CountChip(n: Int, label: String, color: androidx.compose.ui.graphics.Color) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Box(
+            Modifier
+                .size(12.dp)
+                .background(color.copy(alpha = 0.35f))
+                .border(1.5.dp, color),
+        )
+        Text("$n $label", style = barlow(13.sp, FontWeight.SemiBold), color = Palette.ink)
+    }
+}
+
+/** Compact key to the hex colours and badges, top-left under the header. */
+@Composable
+private fun Legend(showNew: Boolean, showPois: Boolean, modifier: Modifier = Modifier) {
+    Column(
+        modifier
+            .background(Palette.surface.copy(alpha = 0.92f))
+            .border(Rule.border, Palette.hairline)
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        LegendRow(Palette.good, hatched = false, "On device")
+        LegendRow(Palette.update, hatched = true, "Update available")
+        if (showNew) LegendRow(Palette.accent, hatched = false, "New")
+        LegendRow(Palette.muted, hatched = false, "On this phone")
+        if (showPois) {
+            Text("● / ○ drop: POIs on device / none or old", style = barlow(11.sp), color = Palette.ink)
+        }
+    }
+}
+
+@Composable
+private fun LegendRow(color: androidx.compose.ui.graphics.Color, hatched: Boolean, text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        androidx.compose.foundation.Canvas(Modifier.size(12.dp)) {
+            drawRect(color.copy(alpha = 0.3f))
+            if (hatched) {
+                var x = -size.height
+                while (x < size.width) {
+                    drawLine(color.copy(alpha = 0.7f), Offset(x, size.height), Offset(x + size.height, 0f), 1.5f)
+                    x += size.width / 3
+                }
+            }
+            drawRect(color, style = Stroke(width = 1.5.dp.toPx()))
+        }
+        Text(text, style = barlow(11.sp), color = Palette.ink)
     }
 }
 
@@ -729,8 +878,9 @@ private fun HintCard(drawMode: Boolean, deviceHexes: Int) {
             if (drawMode) {
                 "Drag a box across the area you want."
             } else {
-                "Tap “Select area”, then drag a box. Shaded hexagons are downloaded; " +
-                    "a green check means the device has them too."
+                "Tap “Select area”, then drag a box. Green hexes are on the device; ochre, " +
+                    "hatched ones have an update. A filled drop means the device has their " +
+                    "water stops and bike shops."
             },
             style = barlow(14.sp),
             color = if (drawMode) Palette.accent else Palette.muted,

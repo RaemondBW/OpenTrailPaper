@@ -26,21 +26,20 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DirectionsBike
 import androidx.compose.material.icons.filled.DragHandle
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -59,7 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onPlaced
@@ -92,18 +91,24 @@ import kotlin.math.roundToInt
  */
 @Composable
 fun DashboardEditorSheet(ble: BleManager, onDismiss: () -> Unit) {
-    var config by remember { mutableStateOf(ble.dashConfig ?: DashConfig(emptyList())) }
+    var config by remember { mutableStateOf(ble.dashTarget ?: DashConfig(emptyList())) }
     var pageIx by remember { mutableIntStateOf(0) }
     var dirty by remember { mutableStateOf(false) }
     // The page editor, pushed over this sheet for the selected data page.
     var editing by remember { mutableStateOf(false) }
+    val connected = ble.state == BleManager.ConnState.CONNECTED
+    // Something to save: differs from what is saved/on the device, or —
+    // connected — a saved layout is still waiting (retry a failed send).
+    val canSave = config.pages.isNotEmpty() &&
+        (config != ble.dashTarget || (connected && ble.pendingDashConfig != null))
 
-    // The device is the source of truth: if it corrects or rejects what we sent,
-    // adopt what it actually holds rather than keeping a local fiction on screen.
-    // Skipped while the rider has unsent edits, so a stray notify can't wipe work
-    // in progress.
-    LaunchedEffect(ble.dashConfig) {
-        val fromDevice = ble.dashConfig
+    // The device is the source of truth once it has the layout: if it corrects
+    // or rejects what we sent, adopt what it actually holds rather than keeping
+    // a local fiction on screen. Skipped while the rider has unsaved edits, so a
+    // stray notify can't wipe work in progress. A saved offline layout is the
+    // target until it syncs.
+    LaunchedEffect(ble.dashTarget) {
+        val fromDevice = ble.dashTarget
         if (!dirty && fromDevice != null) {
             config = fromDevice
             if (pageIx >= config.pages.size) pageIx = 0
@@ -130,17 +135,21 @@ fun DashboardEditorSheet(ble: BleManager, onDismiss: () -> Unit) {
                 // — a comparison, not a flag someone has to remember to set, so
                 // a write that never landed leaves the button live for a retry
                 // and it goes quiet by itself once the device echoes a match.
-                enabled = config.pages.isNotEmpty() && config != ble.dashConfig,
+                // Disconnected, Save keeps the layout for the next connect.
+                enabled = canSave,
                 onClick = {
-                    ble.sendDashConfig(config)
+                    ble.saveDashConfig(config)
                     dirty = false
                 },
             ) {
-                Text("Send", style = TypeScale.bodyStrong)
+                Text(if (connected) "Send" else "Save", style = TypeScale.bodyStrong)
             }
         },
     ) {
-        if (ble.dashConfig == null) {
+        // Only a layout this device has never reported is off limits: the
+        // cached copy from the last connection is editable offline, but an
+        // invented default would overwrite the rider's real one.
+        if (ble.dashTarget == null) {
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                 Column(
                     Modifier.padding(32.dp),
@@ -149,8 +158,9 @@ fun DashboardEditorSheet(ble: BleManager, onDismiss: () -> Unit) {
                 ) {
                     Text("Connect to edit", style = TypeScale.title, color = Palette.ink)
                     Text(
-                        "The layout is read from the device, so it can't be edited until " +
-                            "the head unit is connected.",
+                        "The layout is read from the device, so connect to your " +
+                            "OpenTrailPaper once. After that it can be edited any time and " +
+                            "syncs on the next connect.",
                         style = TypeScale.body,
                         color = Palette.muted,
                     )
@@ -164,9 +174,23 @@ fun DashboardEditorSheet(ble: BleManager, onDismiss: () -> Unit) {
                 .verticalScroll(rememberScrollState())
                 .padding(vertical = 16.dp),
         ) {
+            if (ble.pendingDashConfig != null || !connected) {
+                PendingSyncHint(
+                    when {
+                        ble.pendingDashConfig == null ->
+                            "Not connected · edits are saved and sync on the next connect"
+                        connected && ble.dashWaitingForDevice ->
+                            "Waiting for the device · it saves the layout once the ride stops recording"
+                        connected -> "Syncing layout…"
+                        else -> "Will sync when connected"
+                    },
+                    Modifier.padding(horizontal = 20.dp).padding(bottom = 8.dp),
+                )
+            }
             PageCarousel(
                 useMiles = ble.useMiles,
                 config = config,
+                maxPages = ble.dashMaxPages,
                 pageIx = pageIx,
                 onSelect = { i ->
                     pageIx = i
@@ -199,6 +223,8 @@ fun DashboardEditorSheet(ble: BleManager, onDismiss: () -> Unit) {
                         pages = config.pages + when (kind) {
                             DashConfig.PageKind.MUSIC -> DashConfig.Page.music()
                             DashConfig.PageKind.WORKOUT -> DashConfig.Page.workout()
+                            DashConfig.PageKind.STOPWATCH -> DashConfig.Page.stopwatch()
+                            DashConfig.PageKind.SEGMENT -> DashConfig.Page.segment()
                             else -> DashConfig.Page.fields()
                         },
                     )
@@ -253,6 +279,65 @@ fun DashboardEditorSheet(ble: BleManager, onDismiss: () -> Unit) {
                         )
                     }
 
+                    page.isStopwatch -> Card {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Filled.Timer,
+                                contentDescription = null,
+                                tint = Palette.ink,
+                            )
+                            Spacer(Modifier.size(8.dp))
+                            Text("Stopwatch", style = TypeScale.bodyStrong, color = Palette.ink)
+                        }
+                        Text(
+                            "Your own clock, separate from the ride timer: big digits with " +
+                                "START/PAUSE, RESET and LAP buttons on the panel. LAP works " +
+                                "while it runs, RESET once it's paused. Each lap, and the " +
+                                "one in progress, shows its time and average speed, plus " +
+                                "average cadence and power when those sensors are " +
+                                "connected. It keeps running while you're " +
+                                "on other pages. Needs device firmware v1.23 or newer.",
+                            style = TypeScale.body,
+                            color = Palette.muted,
+                        )
+                    }
+
+                    page.isSegment -> Card {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Flag, contentDescription = null, tint = Palette.ink)
+                            Spacer(Modifier.size(8.dp))
+                            Text("Segment", style = TypeScale.bodyStrong, color = Palette.ink)
+                        }
+                        Text(
+                            "Live Strava segments. Sync your starred segments in Settings > " +
+                                "Accounts > Strava. Away from them the page shows the nearest " +
+                                "start within 5 km; ride through a start and it times the " +
+                                "effort against your PR, then shows your result. Efforts are " +
+                                "timed on any page. Needs device firmware v1.23 or newer.",
+                            style = TypeScale.body,
+                            color = Palette.muted,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Switch to this page when a segment starts",
+                                style = TypeScale.body, color = Palette.ink,
+                                modifier = Modifier.weight(1f),
+                            )
+                            EinkSwitch(
+                                checked = page.autoShow,
+                                onCheckedChange = { on ->
+                                    config = config.copy(
+                                        pages = config.pages.toMutableList().also {
+                                            it[pageIx] = page.copy(autoShow = on)
+                                        },
+                                    )
+                                    dirty = true
+                                },
+                            )
+                        }
+                    }
+
                     else -> Card {
                         Text("Fields", style = TypeScale.bodyStrong, color = Palette.ink)
                         Text(
@@ -277,10 +362,11 @@ fun DashboardEditorSheet(ble: BleManager, onDismiss: () -> Unit) {
             pageTitle = "Page $n",
             layout = page.layout,
             useMiles = ble.useMiles,
-            canSend = config.pages.isNotEmpty() && config != ble.dashConfig,
+            canSend = canSave,
+            offline = !connected,
             onChange = { l -> mutateAt(pageIx) { l } },
             onSend = {
-                ble.sendDashConfig(config)
+                ble.saveDashConfig(config)
                 dirty = false
             },
             onBack = { editing = false },
@@ -298,6 +384,8 @@ fun DashboardEditorSheet(ble: BleManager, onDismiss: () -> Unit) {
 private fun PageCarousel(
     useMiles: Boolean,
     config: DashConfig,
+    /** Content pages the device holds (DeviceHello.dash_max_pages, else 4). */
+    maxPages: Int,
     pageIx: Int,
     onSelect: (Int) -> Unit,
     onRemove: (Int) -> Unit,
@@ -376,10 +464,12 @@ private fun PageCarousel(
             }
         }
 
-        if (config.contentPages < DashConfig.MAX_PAGES) {
+        if (config.contentPages < maxPages) {
             AddPageCard(
                 hasMusic = config.hasMusicPage,
                 hasWorkout = config.hasWorkoutPage,
+                hasStopwatch = config.hasStopwatchPage,
+                hasSegment = config.hasSegmentPage,
                 onAdd = onAdd,
             )
         }
@@ -402,11 +492,10 @@ private fun PageCard(
             Modifier
                 .padding(top = 9.dp, end = 9.dp)
                 .size(width = 124.dp, height = 206.dp)
-                .clip(RoundedCornerShape(8.dp))
                 .border(
                     border.dp,
                     if (selected) Palette.accent else Palette.hairline,
-                    RoundedCornerShape(8.dp),
+                    RectangleShape,
                 )
                 .clickable(onClick = onTap),
         ) {
@@ -419,6 +508,12 @@ private fun PageCard(
                     Modifier.fillMaxWidth().aspectRatio(540f / 960f),
                 )
                 DashConfig.PageKind.WORKOUT -> WorkoutPagePreview(
+                    Modifier.fillMaxWidth().aspectRatio(540f / 960f),
+                )
+                DashConfig.PageKind.STOPWATCH -> StopwatchPagePreview(
+                    Modifier.fillMaxWidth().aspectRatio(540f / 960f),
+                )
+                DashConfig.PageKind.SEGMENT -> SegmentPagePreview(
                     Modifier.fillMaxWidth().aspectRatio(540f / 960f),
                 )
                 DashConfig.PageKind.FIELDS -> DashPreview(
@@ -435,13 +530,12 @@ private fun PageCard(
                 Modifier
                     .align(Alignment.TopEnd)
                     .size(24.dp)
-                    .clip(CircleShape)
                     .background(Color.White)
                     .clickable(onClick = onRemove),
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
-                    Modifier.size(20.dp).clip(CircleShape).background(Color(0xFFE53935)),
+                    Modifier.size(20.dp).background(Palette.ink),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -461,6 +555,8 @@ private fun PageCard(
 private fun AddPageCard(
     hasMusic: Boolean,
     hasWorkout: Boolean,
+    hasStopwatch: Boolean,
+    hasSegment: Boolean,
     onAdd: (DashConfig.PageKind) -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -468,8 +564,7 @@ private fun AddPageCard(
         Column(
             Modifier
                 .size(width = 124.dp, height = 206.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .border(1.5.dp, Palette.hairline, RoundedCornerShape(8.dp))
+                .border(1.5.dp, Palette.hairline)
                 .clickable { menu = true },
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
@@ -502,6 +597,20 @@ private fun AddPageCard(
                         Icon(Icons.Filled.DirectionsBike, contentDescription = null)
                     },
                     onClick = { menu = false; onAdd(DashConfig.PageKind.WORKOUT) },
+                )
+            }
+            if (!hasStopwatch) {
+                DropdownMenuItem(
+                    text = { Text("Stopwatch", style = TypeScale.body) },
+                    leadingIcon = { Icon(Icons.Filled.Timer, contentDescription = null) },
+                    onClick = { menu = false; onAdd(DashConfig.PageKind.STOPWATCH) },
+                )
+            }
+            if (!hasSegment) {
+                DropdownMenuItem(
+                    text = { Text("Segment", style = TypeScale.body) },
+                    leadingIcon = { Icon(Icons.Filled.Flag, contentDescription = null) },
+                    onClick = { menu = false; onAdd(DashConfig.PageKind.SEGMENT) },
                 )
             }
         }

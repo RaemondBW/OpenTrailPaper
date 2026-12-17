@@ -6,6 +6,15 @@
 #include <ctime>
 #include "radar.h"
 
+// The SD card as the UI reports it (ride_recorder::sdCardState()). UNREADABLE
+// is a card that answered but would not mount: exFAT or unformatted, since the
+// FAT driver is built without exFAT — the fix is reformatting it as FAT32.
+enum SdCardState : uint8_t {
+    SD_CARD_OK = 0,           // mounted (or lent to a USB host)
+    SD_CARD_NONE = 1,         // nothing answered: no card in the slot
+    SD_CARD_UNREADABLE = 2,   // a card answered, the filesystem did not mount
+};
+
 // Single shared snapshot of everything the UI and recorder consume.
 // Producers (GPS task, BLE callbacks, battery poll) take the lock, update
 // their fields, release. Consumers copy the whole struct under the lock.
@@ -19,8 +28,18 @@ struct RideState {
     bool     everHadFix = false;   // lat/lon hold the last known position
     double   latitude = 0.0;
     double   longitude = 0.0;
+    // millis() when latitude/longitude last came from a fix: tells a new fix
+    // from the same one read twice, and stamps it (the segment matcher).
+    uint32_t gpsFixMs = 0;
     float    altitudeM = 0.0f;
+    // THE speed: what the dashboard shows, the recorder times "moving" by and
+    // the phone gets. Arbitrated by speed_source::publish() from the sources
+    // below — wheel sensor, then the device's GPS, then the phone — and never
+    // written directly by a producer.
     float    speedKmh = 0.0f;
+    uint8_t  speedSource = 0;      // speed_source::Source behind speedKmh
+    // The receiver's own ground speed, 0 without a fresh fix (gps_service).
+    float    gpsSpeedKmh = 0.0f;
     float    courseDeg = 0.0f;     // heading over ground, valid when moving
     uint8_t  satellites = 0;
     bool     timeValid = false;
@@ -41,6 +60,13 @@ struct RideState {
     // The phone's own clock at that fix. Better than ours for stamping a
     // record: with no GPS lock our time comes from the RTC, which drifts.
     time_t   phoneUtc = 0;
+    // Speed and direction of travel from the phone stream (phone_motion.h):
+    // the phone's own values when it sent them, else derived from successive
+    // fixes. speed_source::publish() uses them when neither a wheel sensor nor the
+    // receiver has a fix to offer.
+    float    phoneSpeedKmh = 0.0f;
+    bool     phoneCourseValid = false;   // stays set: a stopped rider keeps it
+    float    phoneCourseDeg = 0.0f;
 
     // Terrain elevation at the current position, from the DEM baked into the
     // map tiles (set by the UI task). Used for ascent/grade instead of the
@@ -62,10 +88,18 @@ struct RideState {
     // or one that has rolled out of range), so "connected" is judged by DATA
     // arriving, not by the stack's opinion of the link — see ui_dashboard.
     uint32_t hrMs = 0, powerMs = 0, cadenceMs = 0;
-    // millis() of the last observed WHEEL rotation (CSC wheel-rev counter
-    // advancing). Movement evidence for auto-pause — no wheel circumference
-    // needed, since "is it turning" is the only question asked of it.
+    // Wheel speed sensor (CSC wheel data — wheel_speed.h, fed by ble_sensors).
+    // wheelMoveMs: millis() of the last NEW wheel revolution — movement
+    // evidence for auto-pause. wheelDataMs: millis() of the last packet with
+    // wheel data at all, moving or not — the sensor is alive and a source.
+    // wheelSpeedKmh is the speed at the last revolution; speed_source decays it
+    // to 0 by wheelMoveMs. wheelDistM only ever grows (plausible revolutions x
+    // circumference since boot); the recorder takes per-tick deltas of it.
+    bool     speedSensorConnected = false;
     uint32_t wheelMoveMs = 0;
+    uint32_t wheelDataMs = 0;
+    float    wheelSpeedKmh = 0.0f;
+    double   wheelDistM = 0.0;
 
     RadarState radar;
 
@@ -78,12 +112,17 @@ struct RideState {
     float    gradePercent = 0.0f;
     bool     gradeValid = false;
     float    climbedM = 0.0f;
+    // The SD card filled mid-ride: the ride keeps timing but its file stopped
+    // growing. The status bar says SD FULL.
+    bool     cardFull = false;
 
     // Loaded route progress, mirrored here (rather than read from routes::) so
     // the dashboard's ROUTE LEFT field stays renderable on the host preview
     // build, which has no routes module.
     bool     routeActive = false;
     float    routeRemainingKm = 0.0f;
+    // SdCardState, mirrored the same way for the status bar's "NO SD" chip.
+    uint8_t  sdCard = SD_CARD_OK;
 
     // Optional Qwiic sensors (aux_sensors.h). All absent-safe: baroValid and
     // compassValid stay false when the chips are not fitted, and every consumer
@@ -123,6 +162,7 @@ struct RideSummary {
     time_t   endUtc = 0;
     int16_t  tzMin = -420;
     bool     useMiles = false;
+    bool     cardFull = false;     // the SD card filled: the saved track ends early
 };
 
 // Metric <-> imperial display helpers. Host-safe (used by the preview harness

@@ -16,6 +16,8 @@
 #include "config.h"
 #include "ride_state.h"
 #include "routes.h"
+#include "phone_motion.h"
+#include "speed_source.h"
 #include "settings.h"
 #include "rtc_clock.h"
 #include "board_power.h"
@@ -92,6 +94,24 @@ constexpr size_t AGNSS_CAP = 32 * 1024;
 float headX = 0, headY = 0;
 bool headingPrimed = false;
 
+// A fix (and the speed that came with it) is only current for this long after
+// the last RMC/GGA that carried it. TinyGPS++ never clears isValid(): once a
+// field has been committed it stays "valid" forever, holding the last value,
+// and an RMC with status V (no fix) simply doesn't commit speed/location. So
+// validity alone would latch the last speed through a lost fix or a receiver
+// that goes silent — freshness has to be judged by age().
+constexpr uint32_t kFixStaleMs = 3000;
+
+bool fixFresh() {
+    return gps.location.isValid() && gps.location.age() < kFixStaleMs;
+}
+
+// Ground speed, or 0 when there is no current fix to back it.
+float freshSpeedKmh() {
+    if (!fixFresh() || !gps.speed.isValid() || gps.speed.age() >= kFixStaleMs) return 0.0f;
+    return (float)gps.speed.kmph();
+}
+
 // Days-from-civil (Howard Hinnant) — TinyGPS gives calendar UTC, FIT wants
 // an epoch timestamp and the RTC may not be set yet.
 time_t toUnix(int y, unsigned m, unsigned d, unsigned hh, unsigned mm, unsigned ss) {
@@ -104,15 +124,42 @@ time_t toUnix(int y, unsigned m, unsigned d, unsigned hh, unsigned mm, unsigned 
     return static_cast<time_t>(days) * 86400 + hh * 3600 + mm * 60 + ss;
 }
 
+// The receiver's date and time of day as one UTC epoch, with the day rollover
+// held together. The time comes with every GGA and RMC but the date only with
+// RMC, and the sentences arrive one at a time: for the milliseconds between
+// the new day's first GGA and its RMC the parser holds 00:00:00 against
+// yesterday's date, a day early. A record stamped then stepped back a day and
+// the next one forward again. When the time is newer than the date and the
+// pair reads a day behind the last answer, the date is stale: it is tomorrow.
+time_t gpsUnix() {
+    static time_t last = 0;
+    time_t u = toUnix(gps.date.year(), gps.date.month(), gps.date.day(),
+                      gps.time.hour(), gps.time.minute(), gps.time.second());
+    const long back = static_cast<long>(last - u);
+    if (gps.time.age() < gps.date.age() && back > 86400 - 60 && back < 86400 + 60) u += 86400;
+    last = u;
+    return u;
+}
+
+// Satellites in view: the GSV totals of the three constellations, but never
+// fewer than are in use. The lean output profile sends GSV only every fifth
+// fix while GGA (in use) comes every fix, so a sky that just filled in, or the
+// first seconds after a wake before any GSV, would otherwise read in use > in
+// view (#111). A satellite in use is in view by definition.
+int satsInView(int inUse) {
+    int inView = (gpgsvInView.isValid() ? atoi(gpgsvInView.value()) : 0) +
+                 (glgsvInView.isValid() ? atoi(glgsvInView.value()) : 0) +
+                 (bdgsvInView.isValid() ? atoi(bdgsvInView.value()) : 0);
+    return inView > inUse ? inView : inUse;
+}
+
 // Compact 1 Hz acquisition telemetry to USB serial, so first-fix behaviour can
 // be watched and iterated on live. Serial-only (never the SD log). Everything
 // here is read-only against the shared TinyGPS parser, called from the GPS task.
 void printSerialTelemetry() {
 #if GPS_DEBUG_SERIAL
     bool fix = gps.location.isValid() && gps.location.age() < 3000;
-    int inView = (gpgsvInView.isValid() ? atoi(gpgsvInView.value()) : 0) +
-                 (glgsvInView.isValid() ? atoi(glgsvInView.value()) : 0) +
-                 (bdgsvInView.isValid() ? atoi(bdgsvInView.value()) : 0);
+    int inView = satsInView(gps.satellites.isValid() ? (int)gps.satellites.value() : 0);
     int fixType = gngsaFix.isValid() && *gngsaFix.value()
                       ? atoi(gngsaFix.value())
                       : (gpgsaFix.isValid() ? atoi(gpgsaFix.value()) : 0);
@@ -156,19 +203,39 @@ void printSerialTelemetry() {
 #endif
 }
 
-bool waitForBytes(uint32_t timeoutMs) {
+// True once a whole NMEA sentence with a valid checksum arrives.
+bool waitForNmea(uint32_t timeoutMs) {
     uint32_t start = millis();
+    char line[96];
+    size_t n = 0;
     while (millis() - start < timeoutMs) {
-        if (SerialGPS.available()) {
-            while (SerialGPS.available()) SerialGPS.read();
-            return true;
+        while (SerialGPS.available()) {
+            char c = SerialGPS.read();
+            if (c == '$') { n = 0; line[n++] = c; continue; }
+            if (!n) continue;
+            if (c == '\r' || c == '\n') {
+                line[n] = 0;
+                const char* star = strchr(line, '*');
+                if (star && star - line > 1 && strlen(star) >= 3) {
+                    uint8_t ck = 0;
+                    for (const char* p = line + 1; p < star; ++p) ck ^= (uint8_t)*p;
+                    if (ck == (uint8_t)strtoul(star + 1, nullptr, 16)) return true;
+                }
+                n = 0;
+                continue;
+            }
+            if (n < sizeof(line) - 1) line[n++] = c; else n = 0;
         }
         delay(10);
     }
     return false;
 }
 
-// L76K modules talk PCAS at 9600; if that fails assume u-blox M10Q at 38400.
+// L76K modules talk PCAS; begin() finds the baud. Otherwise u-blox M10Q at 38400.
+// $PCAS01,5 = 115200.
+constexpr uint32_t L76K_BAUD = 115200;
+const char* const L76K_BAUD_CMD = "$PCAS01,5*19\r\n";
+
 void configureL76KOutput() {
 #ifdef PM_GPS_LEAN_NMEA
     const char* body = gps_output_profile::lean;
@@ -216,7 +283,7 @@ bool begin() {
     // between task polls and drop bytes mid-sentence — a dropped GGA/RMC costs a
     // whole second of fix confirmation. Must be set before begin().
     SerialGPS.setRxBufferSize(1024);
-    SerialGPS.begin(9600, SERIAL_8N1, BOARD_GPS_RXD, BOARD_GPS_TXD);
+    SerialGPS.begin(L76K_BAUD, SERIAL_8N1, BOARD_GPS_RXD, BOARD_GPS_TXD);
     // Preserve GPS pins on SDKs that enable GPIO isolation. This SDK already
     // has SLP_SEL clear; log registers so this is not mistaken for a proven fix.
     // Keeping XTAL/pins active alone does not guarantee UART RX through sleep.
@@ -241,7 +308,7 @@ bool begin() {
         }
     });
 #ifdef PM_GPS_EVENT_RX
-    // Arduino defaults to a one-byte FIFO threshold at 9600 baud. Batch
+    // Arduino defaults to a one-byte FIFO threshold. Batch
     // interrupts while retaining a short RX timeout for the end of a burst.
     bool fifoOk = SerialGPS.setRxFIFOFull(64);
     bool timeoutOk = SerialGPS.setRxTimeout(2);
@@ -250,17 +317,47 @@ bool begin() {
     gps_rx_guard::begin();
     delay(100);
 
-    if (initL76K()) {
-        Serial.println("[gps] CASIC/L76K initialized @9600");
-        moduleDetected = true;
-        moduleKind = GPS_CASIC;
-        return true;
+    // The L76K runs at 115200 (L76K_BAUD). It keeps its baud on its backup
+    // supply, so a new or reset module answers at its 9600 default, or at
+    // whatever it was last set to. Find it, move it to 115200 and save that.
+    static const uint32_t kL76KBauds[] = {L76K_BAUD, 9600, 38400, 57600, 19200, 4800};
+    for (uint32_t baud : kL76KBauds) {
+        if (baud != L76K_BAUD) {
+            SerialGPS.updateBaudRate(baud);
+            delay(50);
+        }
+        if (!initL76K()) continue;
+        if (baud == L76K_BAUD) {
+            Serial.printf("[gps] CASIC/L76K initialized @%lu\n", (unsigned long)baud);
+            moduleDetected = true;
+            moduleKind = GPS_CASIC;
+            return true;
+        }
+        diag::log("gps: L76K answered at %lu baud; switching to %lu",
+                  (unsigned long)baud, (unsigned long)L76K_BAUD);
+        SerialGPS.write(L76K_BAUD_CMD);
+        SerialGPS.flush();
+        delay(200);
+        SerialGPS.updateBaudRate(L76K_BAUD);
+        delay(200);
+        if (initL76K()) {
+            SerialGPS.write("$PCAS00*01\r\n");   // save to the module's flash
+            Serial.printf("[gps] CASIC/L76K found @%lu, moved to %lu\n",
+                          (unsigned long)baud, (unsigned long)L76K_BAUD);
+            moduleDetected = true;
+            moduleKind = GPS_CASIC;
+            return true;
+        }
+        diag::log("gps: L76K did not answer at %lu after the switch", (unsigned long)L76K_BAUD);
+        SerialGPS.updateBaudRate(baud);   // keep looking from where it was
+        delay(50);
     }
 
     // Not an L76K — try u-blox M10Q default baud rate. It streams NMEA out
-    // of the box, so just verify data is flowing.
+    // of the box; require a checksummed sentence, not just any byte, since a
+    // receiver at another baud also produces bytes here.
     SerialGPS.updateBaudRate(38400);
-    if (waitForBytes(2000)) {
+    if (waitForNmea(2000)) {
         Serial.println("[gps] u-blox M10Q detected @38400");
         moduleDetected = true;
         moduleKind = GPS_UBLOX;
@@ -268,7 +365,7 @@ bool begin() {
     }
 
     SerialGPS.updateBaudRate(9600);
-    if (waitForBytes(2000)) {
+    if (waitForNmea(2000)) {
         Serial.println("[gps] NMEA stream detected @9600");
         moduleDetected = true;
         return true;
@@ -680,14 +777,20 @@ void task(void*) {
         }
         if (gps.location.isUpdated() || gps.satellites.isUpdated()) {
             g_state.with([](RideState& s) {
-                s.gpsFix = gps.location.isValid() && gps.location.age() < 3000;
+                s.gpsFix = fixFresh();
                 if (s.gpsFix) {
                     s.latitude = gps.location.lat();
                     s.longitude = gps.location.lng();
                     s.everHadFix = true;
+                    // When the receiver's sentence carrying it landed (lat()
+                    // has already cleared isUpdated(), so not that).
+                    s.gpsFixMs = millis() - gps.location.age();
                 }
                 if (gps.altitude.isValid()) s.altitudeM = gps.altitude.meters();
-                if (gps.speed.isValid()) s.speedKmh = gps.speed.kmph();
+                // No fix, no speed: never carry the last moving value forward.
+                // The receiver's OWN field; speed_source::publish() below
+                // decides whether it is the speed the rider sees.
+                s.gpsSpeedKmh = freshSpeedKmh();
 
                 // Heading: a single fix's course-over-ground is noisy, so
                 // smooth it with an exponential moving average over the
@@ -696,7 +799,7 @@ void task(void*) {
                 // more trustworthy sample, so the blend weight scales with
                 // speed. Only updated while moving; stopped, the map holds
                 // the last heading instead of spinning on GPS jitter.
-                if (gps.course.isValid() && s.speedKmh > 5.0f) {
+                if (gps.course.isValid() && s.gpsSpeedKmh > 5.0f) {
                     float rad = gps.course.deg() * (float)M_PI / 180.0f;
                     float nx = cosf(rad), ny = sinf(rad);
                     if (!headingPrimed) {
@@ -705,7 +808,7 @@ void task(void*) {
                         headingPrimed = true;
                     } else {
                         // 0.08 (heavy smoothing) up to 0.20 at speed.
-                        float a = 0.08f + 0.006f * (s.speedKmh - 5.0f);
+                        float a = 0.08f + 0.006f * (s.gpsSpeedKmh - 5.0f);
                         if (a > 0.20f) a = 0.20f;
                         headX += a * (nx - headX);
                         headY += a * (ny - headY);
@@ -717,10 +820,33 @@ void task(void*) {
                 if (gps.satellites.isValid()) s.satellites = gps.satellites.value();
                 if (gps.date.isValid() && gps.time.isValid() && gps.date.year() >= 2025) {
                     s.timeValid = true;
-                    s.utc = toUnix(gps.date.year(), gps.date.month(), gps.date.day(),
-                                   gps.time.hour(), gps.time.minute(), gps.time.second());
+                    s.utc = gpsUnix();
                 }
+                // Arbitrate: a live wheel sensor beats this fix; with no fix
+                // of our own, speed and heading come from the phone (if it is
+                // streaming), not from whatever the receiver last held.
+                speed_source::publish(s, millis());
             });
+        }
+
+        // Fix expiry. The block above only runs when the parser commits a new
+        // location or satellite count; if the receiver stops sending (or only
+        // sends sentences that commit neither) the last fix and speed would
+        // stay latched in RideState. Drop them as soon as the fix goes stale,
+        // whatever did or didn't arrive. The loop wakes at least once a second
+        // (UART notify timeout / 50 ms poll), so this lands within ~1 s of
+        // kFixStaleMs.
+        {
+            static bool publishedFresh = false;
+            const bool fresh = fixFresh();
+            if (publishedFresh && !fresh) {
+                g_state.with([](RideState& s) {
+                    s.gpsFix = false;
+                    s.gpsSpeedKmh = 0.0f;
+                    speed_source::publish(s, millis());
+                });
+            }
+            publishedFresh = fresh;
         }
 
         // Persist the position so the map — and the next boot's warm-start
@@ -744,8 +870,7 @@ void task(void*) {
         if (gps.date.isValid() && gps.time.isValid() && gps.date.year() >= 2025 &&
             millis() - lastClockSet > 60000) {
             lastClockSet = millis();
-            time_t u = toUnix(gps.date.year(), gps.date.month(), gps.date.day(),
-                              gps.time.hour(), gps.time.minute(), gps.time.second());
+            time_t u = gpsUnix();
             struct timeval tv = {u, 0};
             settimeofday(&tv, nullptr);
             // Also push GPS time into the coin-cell RTC (every ~10 min), so it
@@ -866,6 +991,11 @@ void task(void*) {
             }
         }
 
+        // Speed-source upkeep every loop: re-arbitrate so a phone or wheel
+        // stream that has gone stale drops out (to the next source, or 0)
+        // without waiting for a fix or a packet to trigger it.
+        g_state.with([](RideState& s) { speed_source::publish(s, millis()); });
+
         // High-rate serial telemetry for live iteration: 1 Hz while searching,
         // 5 Hz-slow (5 s) once locked so the console isn't a firehose.
         {
@@ -895,10 +1025,7 @@ void getDebug(GpsDebug& out) {
     out.failedCksum = gps.failedChecksum();
     out.withFix = gps.sentencesWithFix();
     out.satsInUse = gps.satellites.isValid() ? (int)gps.satellites.value() : 0;
-    out.satsInView =
-        (gpgsvInView.isValid() ? atoi(gpgsvInView.value()) : 0) +
-        (glgsvInView.isValid() ? atoi(glgsvInView.value()) : 0) +
-        (bdgsvInView.isValid() ? atoi(bdgsvInView.value()) : 0);
+    out.satsInView = satsInView(out.satsInUse);
     out.bestSnr = bestSnr;
     out.hdop = gps.hdop.isValid() ? gps.hdop.hdop() : 0;
     out.locValid = gps.location.isValid();
@@ -906,7 +1033,7 @@ void getDebug(GpsDebug& out) {
     out.lat = gps.location.isValid() ? gps.location.lat() : 0;
     out.lon = gps.location.isValid() ? gps.location.lng() : 0;
     out.altM = gps.altitude.isValid() ? gps.altitude.meters() : 0;
-    out.speedKmh = gps.speed.isValid() ? gps.speed.kmph() : 0;
+    out.speedKmh = freshSpeedKmh();
     if (gps.time.isValid()) {
         out.hour = gps.time.hour();
         out.minute = gps.time.minute();

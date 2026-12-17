@@ -11,8 +11,13 @@ import MapKit
 // Deliberately not a per-contact inbox. A mesh channel is one shared
 // conversation, the way a radio net is, and direct messages are the exception —
 // so the channel is the default view and picking a node narrows it.
-struct MeshView: View {
-    @EnvironmentObject var ble: BLEManager
+struct MeshView: View, Equatable {
+    // Not @EnvironmentObject: see BLEScope — this screen redraws only when
+    // what it shows changes, not on every BLE publish.
+    @StateObject private var scope: BLEScope<MeshSnapshot>
+    private var ble: BLEManager { scope.ble }
+    init(ble: BLEManager) { _scope = StateObject(wrappedValue: BLEScope(ble, MeshSnapshot.init)) }
+    nonisolated static func == (a: MeshView, b: MeshView) -> Bool { true }
     @State private var draft = ""
     /// Who we are talking to, as a node NUMBER rather than a `MeshNode` — the
     /// node list is rebuilt from the device on every refresh, so a stored struct
@@ -59,6 +64,7 @@ struct MeshView: View {
     }
 
     var body: some View {
+        let _ = PerfMonitor.body("Mesh")
         NavigationStack {
             VStack(spacing: 0) {
                 header
@@ -73,6 +79,7 @@ struct MeshView: View {
                     // tappable too — that is most of the screen in a short
                     // thread, and it is where a thumb naturally lands.
                     channelBar
+                    shareLocationRow
                     thread
                         .contentShape(Rectangle())
                         .onTapGesture { composerFocused = false }
@@ -113,6 +120,8 @@ struct MeshView: View {
                 if args.contains("-demo-mesh-settings") { showSettings = true }
                 if args.contains("-demo-mesh-map") { showNodeMap = true }
                 if args.contains("-demo-mesh-nodes") { showNodes = true }
+                // The private channel's own thread, with its location switch.
+                if args.contains("-demo-mesh-group") { channel = 1 }
                 if args.contains("-demo-mesh-channels") ||
                    args.contains("-demo-mesh-share") { showChannels = true }
                 return
@@ -129,7 +138,7 @@ struct MeshView: View {
         // baseline to align to, so it hung below the icons beside it.
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Mesh").font(TypeScale.screenTitle).foregroundStyle(Palette.ink)
+                Text("MESH").font(TypeScale.screenTitle).foregroundStyle(Palette.ink)
                 Text(subtitle)
                     .font(BarlowFont.condensed(16, .medium))
                     .tracking(1.2)
@@ -138,13 +147,13 @@ struct MeshView: View {
             }
             Spacer()
             if attached {
-                Toggle("Mesh radio", isOn: Binding(
-                    get: { ble.meshState.enabled },
-                    set: { ble.setMeshEnabled($0) }))
-                    .labelsHidden()
-                    .tint(Palette.accent)
-                    .padding(.trailing, 12)
-                    .accessibilityLabel("Mesh radio")
+                SegmentedSwitch(options: [("On", true), ("Off", false)],
+                                selection: Binding(
+                                    get: { ble.meshState.enabled },
+                                    set: { ble.setMeshEnabled($0) }),
+                                accessibilityName: "Mesh radio")
+                    .fixedSize()
+                    .padding(.trailing, 8)
             }
             Button { showNodes = true } label: {
                 Image(systemName: "person.2")
@@ -156,7 +165,7 @@ struct MeshView: View {
                                 .font(BarlowFont.condensed(11, .bold))
                                 .foregroundStyle(Palette.accentInk)
                                 .padding(.horizontal, 4).padding(.vertical, 1)
-                                .background(Palette.accent).clipShape(Capsule())
+                                .background(Palette.accent).clipShape(Rectangle())
                                 .offset(x: 10, y: -8)
                         }
                     }
@@ -219,8 +228,8 @@ struct MeshView: View {
                                                                 : Palette.ink)
                             .background(channel == c.index ? Palette.accent
                                                            : Palette.surface)
-                            .clipShape(Capsule())
-                            .overlay(Capsule().strokeBorder(
+                            .clipShape(Rectangle())
+                            .overlay(Rectangle().strokeBorder(
                                 channel == c.index ? .clear : Palette.hairline,
                                 lineWidth: 1))
                         }
@@ -237,11 +246,29 @@ struct MeshView: View {
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .foregroundStyle(Palette.accent)
                     .background(Palette.surface)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().strokeBorder(Palette.hairline, lineWidth: 1))
+                    .clipShape(Rectangle())
+                    .overlay(Rectangle().strokeBorder(Palette.ink, lineWidth: 2))
             }
             .padding(.trailing, 16)
             }
+            .padding(.bottom, 10)
+        }
+    }
+
+    /// The location switch for the private channel being read, so turning it
+    /// on is one tap from the conversation rather than buried in the Channels
+    /// sheet. Not on the public channel (sharing there broadcasts to everyone in
+    /// range, which deserves the sheet's warning) and not in a direct thread
+    /// (positions go to the whole channel, not to one node).
+    @ViewBuilder private var shareLocationRow: some View {
+        if recipientNum == nil, let c = currentChannel, !c.isPrimary, c.isPrivate {
+            MeshShareLocationToggle(channel: c, showsIcon: true) {
+                ble.setMeshShareLocation(index: c.index, on: $0)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(Palette.surface)
+            .overlay(Rectangle().strokeBorder(Palette.hairline, lineWidth: 1))
+            .padding(.horizontal, 16)
             .padding(.bottom, 10)
         }
     }
@@ -352,9 +379,9 @@ struct MeshView: View {
                     .lineLimit(1...4)
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .background(Palette.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(Palette.hairline, lineWidth: 1))
+                    .clipShape(Rectangle())
+                    .overlay(Rectangle()
+                        .strokeBorder(Palette.ink, lineWidth: 2))
 
                 Button(action: send) {
                     Image(systemName: "arrow.up")
@@ -362,7 +389,7 @@ struct MeshView: View {
                         .foregroundStyle(Palette.accentInk)
                         .frame(width: 42, height: 42)
                         .background(canSend ? Palette.accent : Palette.faint)
-                        .clipShape(Circle())
+                        .clipShape(Rectangle())
                 }
                 .disabled(!canSend)
             }
@@ -415,7 +442,7 @@ private struct MeshBubble: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 6) {
                     Text(message.date, style: .time)
-                    if !message.outgoing && message.hops > 0 {
+                    if !message.outgoing && (1...7).contains(message.hops) {
                         Text("· \(message.hops) hop\(message.hops == 1 ? "" : "s")")
                     }
                     if !message.outgoing && message.hops == 0 {
@@ -428,8 +455,8 @@ private struct MeshBubble: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
             .background(message.outgoing ? Palette.accent : Palette.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .clipShape(Rectangle())
+            .overlay(Rectangle()
                 .strokeBorder(message.outgoing ? .clear : Palette.hairline, lineWidth: 1))
             if !message.outgoing { Spacer(minLength: 40) }
         }
@@ -529,9 +556,18 @@ private struct MeshNodesSheet: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 5) {
-                                            Text(n.displayName)
+                                            // Short name first: it is what the
+                                            // owner set to be read at a glance,
+                                            // and it is never a hex id.
+                                            Text(n.shortLabel)
                                                 .font(TypeScale.title)
                                                 .foregroundStyle(Palette.ink)
+                                            if !n.longName.isEmpty {
+                                                Text(n.longName)
+                                                    .font(BarlowFont.text(15))
+                                                    .foregroundStyle(Palette.muted)
+                                                    .lineLimit(1)
+                                            }
                                             // The whole point of the glyph: which
                                             // of these has told us where it is.
                                             if let p = n.position {
@@ -581,11 +617,19 @@ private struct MeshNodesSheet: View {
     private func detail(_ n: MeshNode) -> String {
         var parts = [n.nodeId]
         if n.hops == 0 { parts.append("direct · \(n.rssi) dBm") }
-        else { parts.append("\(n.hops) hop\(n.hops == 1 ? "" : "s") away") }
+        else if let h = n.hopsText { parts.append("\(h) away") }
+        else { parts.append("\(n.rssi) dBm") }
         parts.append(RelativeDateTimeFormatter().localizedString(for: n.lastHeard,
                                                                 relativeTo: Date()))
         return parts.joined(separator: " · ")
     }
+}
+
+/// "850 m" / "1.2 km" from the phone to the node, or nil without both positions.
+@MainActor
+func meshDistanceText(_ n: MeshNode, ble: BLEManager) -> String? {
+    guard let p = n.position, let d = ble.distanceMeters(to: p.coordinate) else { return nil }
+    return d < 1000 ? String(format: "%.0f m", d) : String(format: "%.1f km", d / 1000)
 }
 
 /// Where a node says it is, as a line of text. Separate from the pin's callout so
@@ -594,12 +638,7 @@ private struct MeshNodesSheet: View {
 func meshPositionLine(_ n: MeshNode, ble: BLEManager) -> String? {
     guard let p = n.position else { return nil }
     var parts: [String] = []
-    if let d = ble.distanceMeters(to: p.coordinate) {
-        parts.append(d < 1000 ? String(format: "%.0f m away", d)
-                              : String(format: "%.1f km away", d / 1000))
-    } else {
-        parts.append(p.shortText)
-    }
+    parts.append(meshDistanceText(n, ble: ble).map { "\($0) away" } ?? p.shortText)
     if let u = p.uncertaintyM {
         // Say how coarse it is rather than implying the coordinate is exact.
         parts.append(u < 1000 ? String(format: "±%.0f m", u)
@@ -625,7 +664,9 @@ struct MeshMapSheet: View {
             guard let p = n.position else { return nil }
             return MeshNodePin(
                 id: n.num,
-                label: n.displayName,
+                // "ALEX · 2 hops · 1.2 km": how far, without tapping the pin.
+                label: [n.mapLabel, meshDistanceText(n, ble: ble)].compactMap { $0 }.joined(separator: " · "),
+                title: n.longName.isEmpty ? n.nodeId : n.longName,
                 detail: meshPositionLine(n, ble: ble) ?? p.shortText,
                 coordinate: p.coordinate,
                 imprecise: p.isImprecise)
@@ -644,7 +685,7 @@ struct MeshMapSheet: View {
                 if !unpositioned.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("No position reported").trackedLabel()
-                        Text(unpositioned.map(\.displayName).joined(separator: ", "))
+                        Text(unpositioned.map(\.shortLabel).joined(separator: ", "))
                             .font(BarlowFont.text(14))
                             .foregroundStyle(Palette.muted)
                             .fixedSize(horizontal: false, vertical: true)

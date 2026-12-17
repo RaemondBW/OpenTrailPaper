@@ -75,6 +75,7 @@ sdkconfig.old
 # clangd background index (regenerable, binary churn)
 .cache/
 tools/aux_test/aux_test
+tools/phone_motion_test/phone_motion_test
 
 private_keys/*
 
@@ -110,3 +111,9 @@ investigations/*-results.json
 # sync-auth service: local credentials only, never the repo
 cloud/sync-auth/.env
 cloud/sync-auth/node_modules/
+
+# Host test binaries
+tools/wheel_speed_test/wheel_speed_test
+tools/link_test/link_test
+tools/phone_motion_test/phone_motion_test
+tools/segment_test/segment_test

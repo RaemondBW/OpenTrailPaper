@@ -1,21 +1,35 @@
 #include "ride_recorder.h"
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <SD.h>
 #include <SPI.h>
 #include <driver/gpio.h>
+#include <dirent.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+
+#include "ff.h"
 
 #include "config.h"
 #include "fit_writer.h"
 #include "sd_bus.h"
 #include "settings.h"
+#include "speed_source.h"
 #include "usb_storage.h"
 #include "diag.h"
+#include "crash_report.h"
 
 namespace {
 
 FitWriter fit;
 bool sdOk = false;
+// Whether the last mount attempt found a card at all: it answered CMD0 but
+// SD.begin() still failed. That is a card the FAT driver cannot read — exFAT
+// (the SDXC default; FatFs is built with FF_FS_EXFAT 0) or unformatted — and
+// the rider fixes it differently from an empty slot, so the UI says which.
+bool cardAnswered = false;
 // Set when a mount succeeds AFTER boot gave up. Everything gated on the boot
 // mount (routes, the map index, USB mass storage) was skipped in that case and
 // has to be re-run, or the card sits mounted and completely unused.
@@ -28,6 +42,10 @@ char ridePath[48];
 // there. Only startRide()/stopRide() move this.
 bool rideActive = false;
 bool loggedFileLost = false;   // so a lost handle logs once, not once a second
+// A ride file write came up short (FitWriter::writeFailed): noticed once, and
+// whether it was the card filling up, which the rider is told about.
+bool fileWriteFailed = false;
+bool cardFull = false;
 
 double lastLat = 0, lastLon = 0;
 bool havePrevFix = false;
@@ -39,6 +57,10 @@ uint32_t lastFixMs = 0;
 uint32_t lastPhoneFixMs = 0;
 bool phoneSourceLogged = false;
 double distanceM = 0;
+// Wheel-sensor distance baseline: RideState::wheelDistM only ever grows, so
+// each tick's travel is the difference from the last tick's value.
+double lastWheelDistM = 0;
+bool haveWheelBase = false;
 uint32_t timerS = 0;
 uint32_t lastFlushS = 0;
 
@@ -125,6 +147,40 @@ void makeRidePath(char* out, size_t len, time_t utc) {
 // opening any file to repair. Opening a file (repair) while a directory handle
 // is still iterating is a known way to wedge / corrupt the ESP32 SD (FatFs)
 // stack — which showed up as "the device can't recognize the SD card".
+// One ride that recovery found finished: its name (hashed) and its size then.
+struct RideCheck {
+    uint32_t hash;
+    uint32_t size;
+};
+
+uint32_t rideNameHash(const char* name) {   // FNV-1a
+    uint32_t h = 2166136261u;
+    for (; *name; ++name) h = (h ^ (uint8_t)*name) * 16777619u;
+    return h;
+}
+
+constexpr const char* kVerifiedNs = "rides";
+constexpr const char* kVerifiedKey = "verified";
+
+int loadVerifiedRides(RideCheck* out, int max) {
+    Preferences p;
+    if (!p.begin(kVerifiedNs, true)) return 0;
+    const size_t len = p.isKey(kVerifiedKey) ? p.getBytesLength(kVerifiedKey) : 0;
+    int n = 0;
+    if (len && len % sizeof(RideCheck) == 0 && len <= sizeof(RideCheck) * max)
+        n = (int)(p.getBytes(kVerifiedKey, out, len) / sizeof(RideCheck));
+    p.end();
+    return n;
+}
+
+void saveVerifiedRides(const RideCheck* in, int n) {
+    Preferences p;
+    if (!p.begin(kVerifiedNs, false)) return;
+    if (n) p.putBytes(kVerifiedKey, in, sizeof(RideCheck) * n);
+    else p.remove(kVerifiedKey);
+    p.end();
+}
+
 void recoverInterruptedRides() {
     // Keep the NEWEST files when the directory outgrows the scan window, not
     // the first ones FAT happens to hand back. FAT iterates in entry order
@@ -134,42 +190,78 @@ void recoverInterruptedRides() {
     // chronological: evict the smallest name when the window is full.
     constexpr int MAX_SCAN = 32;
     char names[MAX_SCAN][40];
+    uint32_t sizes[MAX_SCAN];
     int nameCount = 0;
     int totalSeen = 0;
+    // The quarantine markers, noted from the same listing (hash of the ride's
+    // name) so the loop below need not look each ride's marker up on the card.
+    // Past kMaxMarks it does, as before.
+    constexpr int kMaxMarks = 16;
+    uint32_t marks[kMaxMarks];
+    int markCount = 0;
+    bool marksComplete = true;
+
+    auto consider = [&](const char* base, uint32_t size) {
+        // Skip our own quarantine markers — they are not rides, and
+        // repairing one would only breed a ".bad.bad".
+        size_t len = strlen(base);
+        if (len >= 4 && strcmp(base + len - 4, ".bad") == 0) {
+            char ride[40];
+            if (len - 4 < sizeof(ride) && markCount < kMaxMarks) {
+                memcpy(ride, base, len - 4);
+                ride[len - 4] = 0;
+                marks[markCount++] = rideNameHash(ride);
+            } else {
+                marksComplete = false;
+            }
+            return;
+        }
+        totalSeen++;
+        int slot = -1;
+        if (nameCount < MAX_SCAN) {
+            slot = nameCount++;
+        } else {
+            int minIdx = 0;
+            for (int i = 1; i < MAX_SCAN; ++i)
+                if (strcmp(names[i], names[minIdx]) < 0) minIdx = i;
+            if (strcmp(base, names[minIdx]) > 0) slot = minIdx;
+        }
+        if (slot >= 0) {
+            strncpy(names[slot], base, sizeof(names[0]) - 1);
+            names[slot][sizeof(names[0]) - 1] = 0;
+            sizes[slot] = size;
+        }
+    };
 
     sdLock();
-    File dir = SD.open(RIDE_DIR);
-    if (dir) {
-        for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
-            if (!f.isDirectory()) {
-                const char* nm = f.name();
-                const char* base = strrchr(nm, '/');
-                base = base ? base + 1 : nm;
-                // Skip our own quarantine markers — they are not rides, and
-                // repairing one would only breed a ".bad.bad".
-                size_t len = strlen(base);
-                if (len >= 4 && strcmp(base + len - 4, ".bad") == 0) {
-                    f.close();
-                    continue;
+    // FatFs directly, as listRides() does: f_readdir only reads directory
+    // entries, where the Arduino File walk opened every file in turn — about
+    // 2.7 s for 84 rides at the card's 4 MHz, every boot.
+    bool listed = false;
+    for (int drv = 0; drv < FF_VOLUMES && !listed; ++drv) {
+        static FF_DIR fdir;
+        static FILINFO fi;
+        char fpath[16];
+        snprintf(fpath, sizeof(fpath), "%d:" RIDE_DIR, drv);
+        if (f_opendir(&fdir, fpath) != FR_OK) continue;
+        while (f_readdir(&fdir, &fi) == FR_OK && fi.fname[0])
+            if (!(fi.fattrib & AM_DIR)) consider(fi.fname, (uint32_t)fi.fsize);
+        f_closedir(&fdir);   // closed before any repair opens a file
+        listed = true;
+    }
+    if (!listed) {
+        File dir = SD.open(RIDE_DIR);
+        if (dir) {
+            for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+                if (!f.isDirectory()) {
+                    const char* nm = f.name();
+                    const char* base = strrchr(nm, '/');
+                    consider(base ? base + 1 : nm, (uint32_t)f.size());
                 }
-                totalSeen++;
-                int slot = -1;
-                if (nameCount < MAX_SCAN) {
-                    slot = nameCount++;
-                } else {
-                    int minIdx = 0;
-                    for (int i = 1; i < MAX_SCAN; ++i)
-                        if (strcmp(names[i], names[minIdx]) < 0) minIdx = i;
-                    if (strcmp(base, names[minIdx]) > 0) slot = minIdx;
-                }
-                if (slot >= 0) {
-                    strncpy(names[slot], base, sizeof(names[0]) - 1);
-                    names[slot][sizeof(names[0]) - 1] = 0;
-                }
+                f.close();
             }
-            f.close();
+            dir.close();   // directory fully closed before any repair opens a file
         }
-        dir.close();   // directory fully closed before any repair opens a file
     }
     if (totalSeen > MAX_SCAN)
         diag::log("ride recovery: %d files on card, scanning the newest %d",
@@ -180,9 +272,34 @@ void recoverInterruptedRides() {
     int deleteCount = 0;
     int repairCount = 0;
     int repaired = 0;
+
+    // Rides already found finished on an earlier boot, by name and size, so
+    // they are not opened again. The quarantine below costs a marker created
+    // and deleted on the card for every file, ~440 ms each at the card's 4 MHz:
+    // ~14 s for a full window, every boot, with the dashboard held back until
+    // recovery returns. A finished ride never changes back, and one whose size
+    // changed is no longer the file that was checked, so it is checked again.
+    // Nothing is skipped by reading it first: any read can be the fatal one the
+    // marker exists for, so a file seen for the first time still gets the full
+    // quarantine.
+    RideCheck verified[MAX_SCAN];
+    const int verifiedCount = loadVerifiedRides(verified, MAX_SCAN);
+    RideCheck nowVerified[MAX_SCAN];
+    int nowVerifiedCount = 0;
+    int skipped = 0;
     for (int i = 0; i < nameCount; ++i) {
         char path[48];
         snprintf(path, sizeof(path), RIDE_DIR "/%.39s", names[i]);
+
+        const RideCheck key = {rideNameHash(names[i]), sizes[i]};
+        bool known = false;
+        for (int k = 0; k < verifiedCount && !known; ++k)
+            known = verified[k].hash == key.hash && verified[k].size == key.size;
+        if (known) {
+            nowVerified[nowVerifiedCount++] = key;
+            ++skipped;
+            continue;
+        }
 
         // Quarantine before touching the file, clear it after. If we never get
         // to the clear — watchdog, panic, power cut — the marker survives on the
@@ -191,7 +308,10 @@ void recoverInterruptedRides() {
         // card reader can undo.
         char mark[56];
         snprintf(mark, sizeof(mark), "%s.bad", path);
-        if (SD.exists(mark)) {
+        bool marked = false;
+        for (int m = 0; m < markCount && !marked; ++m) marked = marks[m] == key.hash;
+        // A hash match is only a hint (two names can share one): confirm it.
+        if ((marked || !marksComplete) && sdExists(mark)) {
             diag::log("ride skipped (previous recovery did not survive it): %s",
                       path);
             continue;
@@ -204,7 +324,9 @@ void recoverInterruptedRides() {
         // the rider never answered, then another reset) are quietly repaired.
         FitWriter::RepairResult r = FitWriter::analyze(SD, path);
         SD.remove(mark);   // survived — this file is not the problem
-        if (r.status == FitWriter::RepairResult::UNFINISHED) {
+        if (r.status == FitWriter::RepairResult::ALREADY_FINISHED) {
+            nowVerified[nowVerifiedCount++] = key;
+        } else if (r.status == FitWriter::RepairResult::UNFINISHED) {
             if (!havePendingRec || strcmp(path, pendingRecPath) > 0) {
                 // Demote the previous candidate — repair it below.
                 if (havePendingRec && repairCount < 8)
@@ -234,6 +356,14 @@ void recoverInterruptedRides() {
     for (int i = 0; i < deleteCount; ++i) SD.remove(toDelete[i]);
     sdUnlock();
 
+    if (skipped)
+        diag::log("ride recovery: %d ride(s) already checked, %d scanned",
+                  skipped, nameCount - skipped);
+    // Rewritten only when it changed, so a steady boot writes no flash.
+    if (nowVerifiedCount != verifiedCount ||
+        memcmp(nowVerified, verified, sizeof(RideCheck) * nowVerifiedCount) != 0)
+        saveVerifiedRides(nowVerified, nowVerifiedCount);
+
     if (havePendingRec) {
         diag::log("ride interrupted: %s — %.2f km, %lu s — awaiting rider",
                   pendingRecPath, pendingScan.distanceM / 1000.0,
@@ -246,6 +376,7 @@ void recoverInterruptedRides() {
 
 void resetStats() {
     distanceM = 0;
+    haveWheelBase = false;
     timerS = 0;
     movingS = 0;
     lastFlushS = 0;
@@ -321,8 +452,9 @@ void accumulateStats(const RideState& s) {
 //
 // Three answers, not two. MOVING and STOPPED are positive testimony: a sensor
 // only votes while its data is fresh (a sleeping power meter abstains rather
-// than testifying "0 W"), and the wheel counter can only ever vote "moving" (a
-// silent one is indistinguishable from an absent one). BLIND is no witnesses
+// than testifying "0 W"). A wheel sensor that is still sending packets with
+// no new revolution testifies "stopped"; one that has gone silent abstains,
+// like the meter. BLIND is no witnesses
 // at all — no fix, every sensor asleep — and the CALLER decides what that
 // means, because it depends on history this function doesn't have: blind
 // moments after real movement is a tunnel and the timer should run; blind
@@ -350,10 +482,12 @@ Motion motionEvidence(const RideState& s, bool resuming) {
         witnesses++;
         if (s.cadenceRpm > 0) moving = true;
     }
+    if (speed_source::sensorFresh(s, now)) witnesses++;   // wheel sensor talking
     if (fresh(s.wheelMoveMs)) moving = true;   // rev counter advanced recently
     if (s.gpsFix) {
         witnesses++;
-        if (s.speedKmh > (resuming ? 5.0f : 3.0f)) moving = true;
+        // The receiver's own speed: the `resuming` bar exists for GPS wobble.
+        if (s.gpsSpeedKmh > (resuming ? 5.0f : 3.0f)) moving = true;
     } else if (s.phoneFixValid && now - s.phoneFixMs < 10000 &&
                s.phoneAccM > 0 && s.phoneAccM <= 50.0f) {
         // No fix of our own: the PHONE's location is the witness of last
@@ -507,6 +641,7 @@ bool mountLocked(bool logFailures) {
         {1000, 1000000},   // last-ditch, slow clock for a marginal card
     };
     unsigned attempt = 0;
+    bool answered = false;   // published once at the end: read lock-free
     for (auto& a : kAttempts) {
         ++attempt;
         uint32_t f = a.freq;
@@ -514,6 +649,7 @@ bool mountLocked(bool logFailures) {
         uint32_t start = millis();
         diag::storageStage(2, attempt);
         SdProbe probe = sdSpiForceIdle();
+        if (probe.r1 == 1) answered = true;
         if (logFailures)
             diag::log("sd probe: try=%u uptime=%lu ready=%d wait=%lu cmd0=0x%02x "
                       "cmd8=0x%02x echo=0x%08lx CS=%d/%d MISO=%d",
@@ -533,6 +669,7 @@ bool mountLocked(bool logFailures) {
             diag::log("sd mount: OK try=%u clock=%luHz duration=%lums type=%u size=%lluMB",
                       attempt, (unsigned long)f, (unsigned long)(millis() - start),
                       SD.cardType(), SD.cardSize() / (1024ULL * 1024ULL));
+            cardAnswered = true;
             return true;
         }
         if (logFailures) {
@@ -551,6 +688,7 @@ bool mountLocked(bool logFailures) {
         SD.end();
         diag::drainDriverLogs();
     }
+    cardAnswered = answered;
     return false;
 }
 
@@ -570,7 +708,7 @@ bool begin() {
     gpio_sleep_sel_dis((gpio_num_t)BOARD_LORA_CS);
     SPI.begin(BOARD_SPI_SCLK, BOARD_SPI_MISO, BOARD_SPI_MOSI);
     sdOk = mountLocked(true);
-    if (sdOk && !SD.exists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
+    if (sdOk && !sdExists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
     sdUnlock();
     if (!sdOk) {
         diag::log("sd: boot mount failed; recording unavailable, diagnostics in RAM/flash; use 'diag'");
@@ -587,6 +725,23 @@ bool begin() {
     // task calls recoverRides() once it is running, still before usb_storage
     // hands the card to a host.
     return true;
+}
+
+// Once per ride, the first time the FIT writer reports a short write: say
+// what happened, and if it is the card filling up, put it in front of the
+// rider (status bar, end-of-ride sheet). The ride keeps timing either way.
+static void noteWriteFailure() {
+    if (fileWriteFailed || !fit.writeFailed()) return;
+    fileWriteFailed = true;
+    cardFull = sdFreeMB() == 0;
+    if (cardFull) {
+        diag::log("rec: SD card full — ride file stops at %lu s; the ride keeps "
+                  "timing", (unsigned long)timerS);
+        g_state.with([](RideState& st) { st.cardFull = true; });
+    } else {
+        diag::log("rec: ride file write failed (%s) at %lu s — records not being "
+                  "written", ridePath, (unsigned long)timerS);
+    }
 }
 
 void startRide() {
@@ -628,6 +783,7 @@ void startRide() {
     resetStats();
     rideActive = true;
     loggedFileLost = false;
+    fileWriteFailed = cardFull = false;
     g_state.with([](RideState& st) {
         st.recording = true;
         st.ridePaused = false;
@@ -638,6 +794,7 @@ void startRide() {
         st.gradeValid = false;
     });
     diag::log("ride start -> %s", ridePath);
+    noteWriteFailure();   // a card already full fails the very first bytes
 }
 
 void stopRide(bool save) {
@@ -649,13 +806,22 @@ void stopRide(bool save) {
     endUtc = s.timeValid ? s.utc : startUtc + timerS + pausedS;
     RideSummary sm = summary();   // fold the roll-up into the FIT session message
     sdLock();
-    fit.finish(endUtc, distanceM, timerS,
-               {movingS, sm.avgSpeedKmh, sm.avgPowerW, sm.normPowerW,
-                sm.avgHrBpm, (float)climbedM});
+    const bool saved = fit.finish(endUtc, distanceM, timerS,
+                                  {movingS, sm.avgSpeedKmh, sm.avgPowerW, sm.normPowerW,
+                                   sm.avgHrBpm, (float)climbedM});
     if (!save) SD.remove(ridePath);
     sdUnlock();
+    noteWriteFailure();   // the closing writes can be the ones that don't fit
+    const char* why = cardFull ? "SD card full"
+                    : fit.writeFailed() ? "SD write failed" : "ride file lost";
     if (!save) {
         diag::log("ride discarded");
+    } else if (!saved) {
+        diag::log("rec: ride NOT saved (%s): %s", why, ridePath);
+    } else if (fit.cutShort()) {
+        // A valid file, but not the whole ride: say so, never plain "saved".
+        diag::log("rec: ride cut short (%s) and kept up to there: %.2f km "
+                  "ridden, %lu s", why, distanceM / 1000.0, (unsigned long)timerS);
     } else {
         diag::log("ride saved: %.2f km, %lu s (+%lu s paused)", distanceM / 1000.0,
                   (unsigned long)timerS, (unsigned long)pausedS);
@@ -663,6 +829,7 @@ void stopRide(bool save) {
                       distanceM / 1000.0, (unsigned long)timerS,
                       (unsigned long)pausedS);
     }
+    fileWriteFailed = cardFull = false;
     // Ride is over — clear the trip so the dashboard reads zero, ready for the
     // next ride (the summary was already captured before stopping).
     resetStats();
@@ -674,6 +841,7 @@ void stopRide(bool save) {
         st.movingS = 0;
         st.climbedM = 0;
         st.gradeValid = false;
+        st.cardFull = false;
     });
 }
 
@@ -722,6 +890,7 @@ RideSummary summary() {
     r.endUtc = endUtc ? endUtc : startUtc + timerS + pausedS;
     r.tzMin = g_state.snapshot().tzMin;
     r.useMiles = g_state.snapshot().useMiles;
+    r.cardFull = cardFull;
     return r;
 }
 
@@ -733,7 +902,7 @@ bool remount(const char* why) {
     sdLock();
     SD.end();
     sdOk = mountLocked(true);
-    if (sdOk && !SD.exists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
+    if (sdOk && !sdExists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
     sdUnlock();
     diag::log("sd: remount (%s) -> %s", why, sdOk ? "ok" : "FAILED");
     return sdOk;
@@ -752,11 +921,15 @@ void retryMountIfNeeded() {
 
     sdLock();
     bool ok = mountLocked(tries < 3);   // stop logging once it's clearly absent
-    if (ok && !SD.exists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
+    if (ok && !sdExists(RIDE_DIR)) SD.mkdir(RIDE_DIR);
     sdUnlock();
 
     if (ok) {
         sdOk = true;
+        // Deliver crash evidence BEFORE flagging the late mount: the UI task
+        // reacts to that flag by exposing the card over USB. This runs on the
+        // main task (loop()), the only one that touches crash delivery.
+        crash_report::onSdMounted("late mount");
         lateMount = true;   // boot ran without a card — see consumeLateMount()
         diag::log("sd: card back after %u retr%s", (unsigned)tries + 1,
                   tries ? "ies" : "y");
@@ -875,19 +1048,102 @@ void recoverRides() {
 // SD is "unavailable" to the firmware while a host computer owns it over USB.
 bool sdMounted() { return sdOk && !usb_storage::hostActive(); }
 
+// A card lent to a USB host is still a card: only a failed mount counts here.
+uint8_t sdCardState() {
+    if (sdOk) return SD_CARD_OK;
+    return cardAnswered ? SD_CARD_UNREADABLE : SD_CARD_NONE;
+}
+
+// One readdir() pass over the directory, NOT File::openNextFile(): that wraps
+// every entry in a File, which stat()s and fopen()s it by path — and each of
+// those is a FatFs search from the top of /rides. Quadratic in the ride count:
+// with ~70 rides at the card's 4 MHz it was over a thousand sector reads, well
+// over a second under sdLock, and the Menu asked for it on every 1 Hz redraw,
+// so the screen was nearly always mid-scan when the rider tapped it.
 int rideCount() {
     if (!sdOk) return 0;
     sdLock();
-    File dir = SD.open(RIDE_DIR);
     int n = 0;
-    if (dir) {
-        for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
-            if (!f.isDirectory()) n++;
-            f.close();
-        }
-        dir.close();
+    if (DIR* d = opendir("/sd" RIDE_DIR)) {   // SD.begin() mounts at /sd
+        while (struct dirent* e = readdir(d))
+            if (e->d_type == DT_REG) n++;
+        closedir(d);
     }
     sdUnlock();
+    return n;
+}
+
+namespace {
+
+// Add one directory entry to the history list if it is a ride worth showing.
+// Once the list is full a newer ride replaces the oldest kept one, so a card
+// with more rides than fit still lists the most recent.
+void keepRide(RideFile* out, int max, int& n, const char* name, uint32_t size,
+              const char* active) {
+    if (name[0] == '.' || size < RIDE_MIN_USEFUL_BYTES) return;  // ._x.fit, stubs
+    if (strlen(name) >= sizeof(out[0].name) || !strcmp(name, active)) return;
+    int slot = n;
+    if (n == max) {
+        slot = 0;
+        for (int i = 1; i < n; ++i)
+            if (strcmp(out[i].name, out[slot].name) < 0) slot = i;
+        if (strcmp(name, out[slot].name) <= 0) return;   // older than all kept
+    } else {
+        n++;
+    }
+    snprintf(out[slot].name, sizeof(out[slot].name), "%s", name);
+    out[slot].size = size;
+}
+
+}  // namespace
+
+// The sizes are the expensive part. readdir() gives names only, and a stat()
+// per name is a FatFs search of /rides from the top — the same quadratic walk
+// rideCount() above stopped doing. FatFs's own f_readdir() hands back each
+// entry's size with its name, so go to it directly: the SD library mounts the
+// card as a numbered FatFs drive ("<n>:"), and with nothing else registering
+// one, that is drive 0. Only if no drive has a /rides does this fall back to
+// readdir() + stat(), which is slow on a full card but still right.
+int listRides(RideFile* out, int max) {
+    if (!sdMounted() || !out || max <= 0) return 0;
+    char active[sizeof(out[0].name)];
+    snprintf(active, sizeof(active), "%s", currentRideFile());
+    int n = 0;
+    sdLock();
+    bool listed = false;
+    for (int drv = 0; drv < FF_VOLUMES && !listed; ++drv) {
+        // static: FILINFO carries a 256-byte long-name buffer, and this runs
+        // on the UI task's stack. Only the UI task calls it.
+        static FF_DIR dir;
+        static FILINFO fi;
+        char path[16];
+        snprintf(path, sizeof(path), "%d:" RIDE_DIR, drv);
+        if (f_opendir(&dir, path) != FR_OK) continue;
+        while (f_readdir(&dir, &fi) == FR_OK && fi.fname[0]) {
+            if (!(fi.fattrib & AM_DIR))
+                keepRide(out, max, n, fi.fname, (uint32_t)fi.fsize, active);
+        }
+        f_closedir(&dir);
+        listed = true;
+    }
+    if (!listed) {
+        if (DIR* d = opendir("/sd" RIDE_DIR)) {
+            while (struct dirent* e = readdir(d)) {
+                if (e->d_type != DT_REG) continue;
+                char path[64];
+                struct stat st;
+                snprintf(path, sizeof(path), "/sd" RIDE_DIR "/%s", e->d_name);
+                if (stat(path, &st) == 0)
+                    keepRide(out, max, n, e->d_name, (uint32_t)st.st_size,
+                             active);
+            }
+            closedir(d);
+        }
+    }
+    sdUnlock();
+    std::sort(out, out + n, [](const RideFile& a, const RideFile& b) {
+        return strcmp(a.name, b.name) > 0;
+    });
     return n;
 }
 
@@ -917,6 +1173,18 @@ void task(void*) {
         }
 
         RideState s = g_state.snapshot();
+
+        // Wheel-sensor travel since the last tick, measured on EVERY tick
+        // (paused ones too) so a pause never banks distance for later. A
+        // delta past 100 m in one tick is a gap in ticking (USB host), not
+        // riding; drop it rather than draw a jump.
+        double wheelDeltaM = 0;
+        if (haveWheelBase) {
+            wheelDeltaM = s.wheelDistM - lastWheelDistM;
+            if (wheelDeltaM < 0 || wheelDeltaM > 100.0) wheelDeltaM = 0;
+        }
+        lastWheelDistM = s.wheelDistM;
+        haveWheelBase = true;
 
         // Auto-pause: freeze the timer once the bike has been demonstrably
         // stopped for the configured run of seconds; resume the moment anything
@@ -1020,57 +1288,90 @@ void task(void*) {
         const bool phoneMode = !s.gpsFix && phoneUsable;
         const bool usePhone = phoneMode && s.phoneFixMs != lastPhoneFixMs;
 
+        // Distance policy. While the wheel sensor is the SPEED source (fresh
+        // and not contradicted by a moving fix — speed_source.h), it is also
+        // the DISTANCE source, GPS or not: revolutions x circumference does not
+        // cut corners on switchbacks, wander while stopped, or drop out under
+        // trees, which is why head units prefer a speed sensor when one is
+        // fitted. Its accuracy is the circumference setting's. Otherwise
+        // distance comes from positions, exactly as before. One source per
+        // tick, so the two never double-count.
+        const bool wheelDist = s.speedSource == speed_source::SENSOR;
+        if (wheelDist) distanceM += wheelDeltaM;
+
+        static bool wheelSourceLogged = false;
+        if (wheelDist != wheelSourceLogged) {
+            wheelSourceLogged = wheelDist;
+            diag::log("rec: distance source -> %s", wheelDist
+                          ? "WHEEL SENSOR" : "positions");
+        }
+
         if (phoneMode != phoneSourceLogged) {
             phoneSourceLogged = phoneMode;
             diag::log("rec: position source -> %s", phoneMode
                           ? "PHONE (own receiver has no fix)" : "device GPS");
         }
 
-        float grade = NAN;
-        if (s.gpsFix || usePhone) {
-            const double lat = s.gpsFix ? s.latitude : s.phoneLat;
-            const double lon = s.gpsFix ? s.longitude : s.phoneLon;
-            // Seconds since the last recorded point. The phone path needs the
-            // real gap: its updates are ~1 s while recording but 3 s otherwise,
-            // and iOS can deliver later still, so assuming the tick interval
-            // would put both the speed and the jitter window out.
-            const uint32_t nowMs = millis();
-            const float dtSec = havePrevFix && lastFixMs
-                                    ? (nowMs - lastFixMs) / 1000.0f
-                                    : (RECORD_INTERVAL_MS / 1000.0f);
-            float phoneSpeedMs = NAN;
+        // No position at all (trainer, indoors, before the first fix) but a
+        // wheel sensor: write positionless records, so the ride still has a
+        // distance and speed trace. Not in phone mode — there the record
+        // waits for the next phone fix, as before, rather than interleaving
+        // position-less points into the track.
+        const bool positionless = !s.gpsFix && !phoneMode && wheelDist;
 
-            if (havePrevFix) {
-                double d = haversineM(lastLat, lastLon, lat, lon);
-                if (s.gpsFix) {
-                    // Reject jitter when stationary and jumps from bad fixes.
-                    if (d > 0.5 && d < 100.0) distanceM += d;
-                } else if (d < 0.5) {
-                    // Below the jitter floor: the rider is stopped. Say zero —
-                    // leaving it unknown would let a reader interpolate a speed
-                    // across the stop.
-                    phoneSpeedMs = 0.0f;
-                } else if (d < 40.0 * dtSec) {
-                    // Same jitter idea as the device path, scaled to the real
-                    // gap: 40 m/s is 144 km/h, so anything past it is a fix
-                    // jumping, not a rider. No distance and no speed claim.
-                    distanceM += d;
-                    if (dtSec > 0.1f) phoneSpeedMs = (float)(d / dtSec);
+        float grade = NAN;
+        if (s.gpsFix || usePhone || positionless) {
+            double lat = NAN, lon = NAN;
+            float phoneSpeedMs = NAN;
+            if (!positionless) {
+                lat = s.gpsFix ? s.latitude : s.phoneLat;
+                lon = s.gpsFix ? s.longitude : s.phoneLon;
+                // Seconds since the last recorded point. The phone path needs the
+                // real gap: its updates are ~1 s while recording but 3 s otherwise,
+                // and iOS can deliver later still, so assuming the tick interval
+                // would put both the speed and the jitter window out.
+                const uint32_t nowMs = millis();
+                const float dtSec = havePrevFix && lastFixMs
+                                        ? (nowMs - lastFixMs) / 1000.0f
+                                        : (RECORD_INTERVAL_MS / 1000.0f);
+
+                if (havePrevFix) {
+                    double d = haversineM(lastLat, lastLon, lat, lon);
+                    if (wheelDist) {
+                        // The wheel already counted this tick: positions
+                        // only move the anchor (below), adding nothing.
+                    } else if (s.gpsFix) {
+                        // Reject jitter when stationary and jumps from bad fixes.
+                        if (d > 0.5 && d < 100.0) distanceM += d;
+                    } else if (d < 0.5) {
+                        // Below the jitter floor: the rider is stopped. Say zero —
+                        // leaving it unknown would let a reader interpolate a speed
+                        // across the stop.
+                        phoneSpeedMs = 0.0f;
+                    } else if (d < 40.0 * dtSec) {
+                        // Same jitter idea as the device path, scaled to the real
+                        // gap: 40 m/s is 144 km/h, so anything past it is a fix
+                        // jumping, not a rider. No distance and no speed claim.
+                        distanceM += d;
+                        if (dtSec > 0.1f) phoneSpeedMs = (float)(d / dtSec);
+                    }
                 }
+                lastLat = lat;
+                lastLon = lon;
+                lastFixMs = nowMs;
+                havePrevFix = true;
+                if (usePhone) lastPhoneFixMs = s.phoneFixMs;
             }
-            lastLat = lat;
-            lastLon = lon;
-            lastFixMs = nowMs;
-            havePrevFix = true;
-            if (usePhone) lastPhoneFixMs = s.phoneFixMs;
             if (s.baroValid) grade = updateGrade(s.baroAltM);
             else if (s.mapElevationValid) grade = updateGrade(s.mapElevationM);
 
             FitWriter::Record r;
             // With no lock of our own, s.utc is whatever the last fix left
             // behind. The phone sent its own clock with the position; prefer it.
+            // Positionless: neither — a stale phoneUtc would repeat a timestamp.
             r.utc = s.gpsFix ? s.utc
-                             : (s.phoneUtc ? s.phoneUtc : (uint32_t)time(nullptr));
+                  : (phoneMode && s.phoneUtc) ? s.phoneUtc
+                                              : (uint32_t)time(nullptr);
             r.latitudeDeg = lat;
             r.longitudeDeg = lon;
             // Record the map DEM elevation so the ride profile is accurate.
@@ -1086,11 +1387,13 @@ void task(void*) {
             // the thing that CALIBRATES the barometer (aux_sensors).
             r.altitudeM = s.baroValid ? s.baroAltM
                         : s.mapElevationValid ? s.mapElevationM : NAN;
-            // s.speedKmh comes from the receiver, so on the phone path it is
-            // whatever the last device fix left behind — stale, and usually the
-            // speed the rider was doing before the signal went. Derive it from
-            // the ground actually covered instead.
-            r.speedMs = s.gpsFix ? s.speedKmh / 3.6f : phoneSpeedMs;
+            // Speed from the same source as the distance: the wheel when it
+            // is counting, else the receiver's own, else — on the phone path —
+            // derived from the ground actually covered between written points
+            // (matching the track, not the phone's latest instantaneous value).
+            r.speedMs = wheelDist ? s.speedKmh / 3.6f
+                      : s.gpsFix  ? s.gpsSpeedKmh / 3.6f
+                                  : phoneSpeedMs;
             r.distanceM = distanceM;
             r.powerW = s.powerW;
             r.heartRate = s.heartRateBpm;
@@ -1098,6 +1401,7 @@ void task(void*) {
             sdLock();
             fit.writeRecord(r);
             sdUnlock();
+            noteWriteFailure();
         }
 
         g_state.with([&](RideState& st) {
@@ -1116,6 +1420,7 @@ void task(void*) {
             sdLock();
             fit.checkpoint();
             sdUnlock();
+            noteWriteFailure();
             lastFlushS = timerS;
         }
     }

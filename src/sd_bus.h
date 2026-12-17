@@ -40,3 +40,21 @@ inline void sdUnlock() {
     power_mgmt::busyRelease();
     if (g_sdMutex) xSemaphoreGiveRecursive(g_sdMutex);
 }
+
+#include <stdio.h>
+#include <sys/stat.h>
+
+// Is there a file or directory at `path` (a card path: "/rides", "/firmware.bin")?
+// ONE FatFs lookup. SD.exists() does two: it stat()s the path and then opens it
+// as well (fopen for a file, opendir for a directory), and on a miss it tries
+// opendir after the failed stat. Each of those searches the parent directory
+// from its first entry, over SPI at the card's 4 MHz, so on a card with a
+// crowded /rides or /maps/tiles the second lookup was pure cost. Hold sdLock()
+// around it like any other card access. The SD library mounts the card at /sd.
+inline bool sdExists(const char* path) {
+    char full[192];
+    const int n = snprintf(full, sizeof(full), "/sd%s", path);
+    if (n <= 0 || n >= (int)sizeof(full)) return false;
+    struct stat st;
+    return stat(full, &st) == 0;
+}

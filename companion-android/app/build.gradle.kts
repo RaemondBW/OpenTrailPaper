@@ -4,6 +4,7 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.protobuf)
 }
 
 // Release signing, kept OUT of the repository.
@@ -52,26 +53,33 @@ val syncUrl: String = (localProps.getProperty("sync.url") ?: System.getenv("OTP_
 // signing certificates, and a token is only minted for an app that passes Play
 // Integrity. Override per build with firebase.* in local.properties.
 val firebaseAppId = localProps.getProperty("firebase.appId") ?: "1:357305860460:android:8ada00c3af7ac9ca073349"
+// Pre-built map tiles (docs/prebuilt-tiles.md): tried before the on-phone
+// Overpass build. Override with tiles.url in local.properties or
+// OTP_TILE_BASE_URL (e.g. http://10.0.2.2:8000/v1/ against a local
+// `python3 -m http.server`); an empty value turns the CDN off.
+val tileBaseUrl: String = (localProps.getProperty("tiles.url") ?: System.getenv("OTP_TILE_BASE_URL")
+    ?: "https://tiles.opentrailpaper.com/v1/").trim()
 val firebaseApiKey = localProps.getProperty("firebase.apiKey") ?: "AIzaSyCPFkwR9pn8raJ-wLr8GrCgF9eRCEdgYtI"
 val firebaseProjectId = localProps.getProperty("firebase.projectId") ?: "opentrailpaper"
 val firebaseSenderId = localProps.getProperty("firebase.senderId") ?: "357305860460"
 
 android {
     namespace = "com.raemond.opentrailpaper"
-    compileSdk = 35
+    compileSdk = 36
     ndkVersion = "26.3.11579264"
 
     defaultConfig {
         applicationId = "com.raemond.opentrailpaper"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         // Kept in step with companion-ios/project.yml (MARKETING_VERSION /
         // CURRENT_PROJECT_VERSION), so the two companions read as one release.
-        versionCode = 10
-        versionName = "0.3"
+        versionCode = 19
+        versionName = "1.4.1"
 
         buildConfigField("String", "CARTO_KEY", "\"${cartoKey.trim()}\"")
         buildConfigField("String", "SYNC_SERVICE_URL", "\"$syncUrl\"")
+        buildConfigField("String", "TILE_BASE_URL", "\"$tileBaseUrl\"")
         buildConfigField("String", "FIREBASE_APP_ID", "\"$firebaseAppId\"")
         buildConfigField("String", "FIREBASE_API_KEY", "\"$firebaseApiKey\"")
         buildConfigField("String", "FIREBASE_PROJECT_ID", "\"$firebaseProjectId\"")
@@ -141,9 +149,49 @@ android {
         // with to the OSM tile, routing and geocoding servers.
         buildConfig = true
     }
+    // The firmware-sim tests (src/testDebug, Robolectric) build the app's
+    // own Application, which reads its strings.
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        // ...and build the app's H3 JNI library for the host JVM into
+        // sim/build/h3jni (sim/HostH3.kt), where H3Native's loadLibrary
+        // finds it. Prepended at run time, after AGP has set its own path.
+        unitTests.all { test ->
+            val h3 = rootProject.file("../sim/build/h3jni").path
+            test.doFirst {
+                val path = test.systemProperties["java.library.path"]?.toString()
+                test.systemProperty("java.library.path", if (path.isNullOrEmpty()) h3 else "$h3${File.pathSeparator}$path")
+            }
+        }
+    }
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+    // The phone link's schema is the repository's one copy, proto/link.proto,
+    // shared with the firmware (nanopb) and iOS (swift-protobuf); Android
+    // generates its classes at build time (docs/ble-link.md). link.options is
+    // nanopb's, not protoc's.
+    sourceSets {
+        getByName("main") {
+            (this as ExtensionAware).extensions.configure<SourceDirectorySet>("proto") {
+                srcDir("../../proto")
+                include("**/*.proto")
+            }
+        }
+    }
+}
+
+protobuf {
+    protoc {
+        artifact = libs.protobuf.protoc.get().toString()
+    }
+    generateProtoTasks {
+        all().forEach { task ->
+            task.builtins {
+                create("java") { option("lite") }
+            }
         }
     }
 }
@@ -194,8 +242,16 @@ dependencies {
     // since the App Check / Custom Tabs artifacts raised it) refuses
     // registerForActivityResult next to a fragment older than 1.3.0.
     implementation(libs.androidx.fragment)
+    // The phone link (link/LinkClient.kt): lite runtime for the classes
+    // generated from proto/link.proto.
+    implementation(libs.protobuf.javalite)
     debugImplementation(libs.androidx.ui.tooling)
     // The byte formats shared with the firmware are pure Kotlin, so they are
     // testable on the JVM with no device and no network.
     testImplementation("junit:junit:4.13.2")
+    // Only for the firmware-sim tests (src/testDebug): they run the real
+    // BleManager, which needs Android's main looper, SharedPreferences and
+    // the android.bluetooth value classes on the JVM. The other unit tests
+    // stay plain JUnit.
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

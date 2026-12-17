@@ -17,9 +17,11 @@
 #include "rtc_clock.h"
 #include "settings.h"
 #include "routes.h"
+#include "segments.h"
 #include "ble_sensors.h"
 #include "ant_sensors.h"
 #include "ble_server.h"
+#include "link.h"
 #include "ride_recorder.h"
 #include "ui_dashboard.h"
 #include "board_power.h"
@@ -34,6 +36,8 @@
 #include "diag.h"
 #include "crash_report.h"
 #include "memfault_service.h"
+
+static TaskHandle_t g_uiTask = nullptr;   // for the stack high-water log
 #include <esp_sleep.h>
 #include <driver/gpio.h>
 #include <soc/rtc_cntl_reg.h>
@@ -72,6 +76,7 @@
 // ---------------------------------------------------------------------------
 #include <esp_heap_caps.h>
 #include <esp_vfs.h>
+
 
 static ssize_t cdcConsoleWrite(int, const void* data, size_t size) {
     return Serial.write((const uint8_t*)data, size);
@@ -362,6 +367,10 @@ void setup() {
     diag::log("cpu %d MHz", getCpuFrequencyMhz());
     // Undo the SD CS latch used for deep sleep before any driver touches SPI.
     gpio_hold_dis((gpio_num_t)BOARD_SD_CS);
+    // Same for the frontlight: shutdownDevice() drives it LOW and gpio_hold_en()s
+    // it. GPIO11 is an RTC pad, so that hold survives the deep-sleep wake and
+    // freezes the pin LOW until released -- LEDC duty writes do nothing.
+    gpio_hold_dis((gpio_num_t)BOARD_BL_EN);
     g_state.begin();
     g_i2cMutex = xSemaphoreCreateMutex();   // guard the shared I2C bus
     g_sdMutex = xSemaphoreCreateRecursiveMutex();  // guard the shared SD bus
@@ -435,15 +444,24 @@ void setup() {
     // say the device was busy — which is what read as a freeze.
     ui_dashboard::bootStep("SD card");
     bool sdOk = ride_recorder::begin();
+    // Crash evidence first: queued crash reports and the pending Memfault dump
+    // go to the card NOW, synchronously, before the UI task exists — and so
+    // before usb_storage::begin() can hand the card to a host. A device that
+    // crashes ~15 s after every boot would otherwise never deliver either.
+    // Bounded work: at most four short reports and one <=64 KiB dump.
+    if (sdOk) crash_report::onSdMounted("boot mount");
     if (sdOk)
         ui_dashboard::bootDetailFor("SD card", "%lu MB free · %d rides",
                                     (unsigned long)ride_recorder::sdFreeMB(),
                                     ride_recorder::rideCount());
+    else if (ride_recorder::sdCardState() == SD_CARD_UNREADABLE)
+        ui_dashboard::bootDetailFor("SD card", "unreadable · FAT32?");
     else
-        ui_dashboard::bootDetailFor("SD card", "no card — logging off");
+        ui_dashboard::bootDetailFor("SD card", "No SD card");
     ui_dashboard::bootStatus("SD card", sdOk);
     if (sdOk) {
         routes::begin();
+        segments::begin();   // starred Strava segments, for the SEGMENT page
     }
     // Restore the wall clock from the coin-cell RTC (which, unlike the ESP32's
     // internal clock, survives a full power-off). Must happen before the GPS
@@ -627,11 +645,16 @@ void setup() {
     // Enable automatic light sleep now that every peripheral (GPS UART, BLE, EPD)
     // is up. No-op + logged warning on a stock framework without CONFIG_PM_ENABLE.
     power_mgmt::begin();
+    workout_service::begin();   // picker cache locks, before any task runs
     BOOT_STEP("power_mgmt done -> creating tasks");
 
     xTaskCreatePinnedToCore(gps_service::task, "gps", 4096, nullptr, 3, nullptr, 0);
     xTaskCreatePinnedToCore(ble_sensors::task, "ble", 6144, nullptr, 2, nullptr, 0);
     xTaskCreatePinnedToCore(ble_server::task, "srv", 4096, nullptr, 1, nullptr, 0);
+    // The phone link: decodes the app's requests, does the SD work they need
+    // and is the one sender on its TX characteristic (src/link.cpp).
+    xTaskCreatePinnedToCore(phone_link::task, "link", phone_link::TASK_STACK, nullptr, 1,
+                            nullptr, 0);
     xTaskCreatePinnedToCore(ride_recorder::task, "rec", 6144, nullptr, 3, nullptr, 1);
     xTaskCreatePinnedToCore(batteryTask, "bat", 3072, nullptr, 1, nullptr, 1);
     // No task at all when nothing is fitted — the whole feature costs an absent
@@ -642,16 +665,30 @@ void setup() {
     // messaging on at runtime, and there has to be a task ready to service it.
     // (meshOk is false only when there was no PSRAM for the message ring, which
     // means the feature cannot work at all.)
+    // 6 KB rather than 4: the X25519 behind Meshtastic PKI (mesh_crypto.cpp) runs
+    // on this task and wants ~1.8 KB of stack of its own at the bottom of a
+    // receive path that was already most of the way down the old 4 KB.
     if (meshOk)
-        xTaskCreatePinnedToCore(mesh_service::task, "mesh", 4096, nullptr, 2,
+        xTaskCreatePinnedToCore(mesh_service::task, "mesh", 6144, nullptr, 2,
                                 nullptr, 0);
-    xTaskCreatePinnedToCore(ui_dashboard::task, "ui", 8192, nullptr, 2, nullptr, 1);
+    // 12 KB: at 8 KB the boot path (applySdUpdate -> SD.exists -> FatFS ->
+    // SPI) ran to within 64 bytes of the end once the speed-sensor UI grew,
+    // and overflowed into a boot loop (Memfault dumps, Oct 2026). loop() logs
+    // the high-water mark so the margin is visible.
+    xTaskCreatePinnedToCore(ui_dashboard::task, "ui", 12288, nullptr, 2, &g_uiTask, 1);
 
     diag::log("boot: all tasks started");
     diag::finishBoot();
 }
 
 void loop() {
+    // Stack margin of the UI task, once after boot and then every 10 min.
+    static uint32_t nextStackLog = 60000;
+    if (g_uiTask && (int32_t)(millis() - nextStackLog) >= 0) {
+        nextStackLog = millis() + 600000;
+        diag::log("stack: ui free=%u bytes (of 12288)",
+                  (unsigned)uxTaskGetStackHighWaterMark(g_uiTask));
+    }
     usb_storage::poll();   // reclaim the SD when the host disconnects
     ride_recorder::retryMountIfNeeded();   // pick a dropped card back up
     power_mgmt::tick();    // hold light sleep off while the USB console is open
@@ -659,7 +696,9 @@ void loop() {
     crash_report::tick();
     memfault_service::tick();
     workout_service::tick();   // pause-at-block-boundary mode
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    // The 1 s cadence, but woken early to scan /workouts or load a workout
+    // the rider tapped on the picker (SD work kept off the UI task).
+    workout_service::serviceFor(1000);
 }
 
 void board_radio_power(bool on) {

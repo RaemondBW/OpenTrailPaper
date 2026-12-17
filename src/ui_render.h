@@ -102,10 +102,9 @@ extern const EpdFont* const kValueLadder[VALUE_LADDER_N];
 int valueFontIndex(const EpdFont* const* ladder, const char* value, int availW,
                    int availH, int unitW);
 
-// `title` is drawn centred in the band — menu, settings and the list screens
-// wear the SAME status bar as the ride and map screens, with their name in it,
-// rather than each inventing a header of its own.
-void statusBar(const RideState& s, uint8_t* fb, const char* title = nullptr);
+// Every screen — ride pages, map, menu, settings and the lists — wears the same
+// status bar. It carries no page title: the screen below already says what it is.
+void statusBar(const RideState& s, uint8_t* fb);
 
 void text(const EpdFont* font, int x, int y, const char* str, uint8_t* fb,
           EpdFontFlags align = EPD_DRAW_ALIGN_LEFT, uint8_t color = 0x00);
@@ -147,19 +146,50 @@ struct WorkoutView;
 void ui_render_workout(const RideState& s, const WorkoutView& v, uint8_t* fb);
 void ui_render_workout_list(const RideState& s, const WorkoutView& v, int page,
                             uint8_t* fb);
+// With nothing loaded the page is the PICKER: the files in /workouts, one
+// per row (title, duration, block count, intensity sparkline), paged by
+// WORKOUT_PICK_ROWS on the same row grid and footer as the block list; the
+// footer's right-hand button (kPagerAction) is REFRESH here. Tap a row to
+// load it. In the loaded-but-not-started (READY) state, the kWorkoutRedo
+// strip becomes "< WORKOUTS", back to this list.
+struct WorkoutPickPage;
+void ui_render_workout_picker(const RideState& s, const WorkoutPickPage& p,
+                              uint8_t* fb);
 extern const EpdRect kWorkoutRedo;
 extern const EpdRect kWorkoutStartNext;
 extern const EpdRect kWorkoutPause;
 extern const EpdRect kWorkoutAll;
-extern const EpdRect kWorkoutPageUp;
-extern const EpdRect kWorkoutPageDown;
-extern const EpdRect kWorkoutClose;
 extern const int kWorkoutRowTop, kWorkoutRowH, kWorkoutRowsPerPage;
 extern const EpdRect kMediaVolDown;
 extern const EpdRect kMediaPrev;
 extern const EpdRect kMediaPlay;
 extern const EpdRect kMediaNext;
 extern const EpdRect kMediaVolUp;
+
+// The STOPWATCH page (`page stopwatch`, stopwatch.h): the elapsed time as big
+// as the panel allows; once there are laps, the total above the lap in
+// progress and the completed laps, newest first. START/PAUSE, RESET and LAP
+// along the footer, each in a fixed place (Stopwatch::canReset/canLap say
+// which are live). Touch targets exported for the dashboard's hit-testing,
+// like the media row's.
+struct Stopwatch;
+void ui_render_stopwatch(const RideState& s, const Stopwatch& sw, uint32_t now,
+                         uint8_t* fb);
+extern const EpdRect kStopwatchToggle;
+extern const EpdRect kStopwatchReset;
+extern const EpdRect kStopwatchLap;
+
+// The SEGMENT page (`page segment`, segment_match.h): live Strava segments.
+// Idle, the nearest starred segment within 5 km (name, distance to its start,
+// length, grade, PR). During an effort, the elapsed time as big as it goes,
+// the live delta against PR pace, and a progress bar with the distance left.
+// After the finish, the time and the delta against the PR (or NEW PR). No
+// touch targets: everything on it happens by riding.
+// With two or more relevant segments (overlapping efforts, nearby starts)
+// the bottom carries the list pager (ui_render_pager, "n / N"): kPagerUp /
+// kPagerDown step to the previous / next segment.
+namespace seg { struct View; }
+void ui_render_segment(const RideState& s, const seg::View& v, uint8_t* fb);
 
 // BLE pairing sheet: the 6-digit code the phone asks the rider to type,
 // drawn over whatever screen is up while the pairing dialog is live.
@@ -183,6 +213,11 @@ const char* dashSizingHint(uint8_t field);
 // toned area is never touched again and the cell reads as dirty rather than
 // inactive. Same problem the map transition already scrubs for.
 bool ui_render_dashboard_toned();
+
+// The greyed-out cells of the frame just drawn, in screen coordinates. Album art
+// counts as toned above but has no rectangle here.
+constexpr int ui_render_kMaxTonedRects = 12;
+int ui_render_dashboard_toned_rects(const EpdRect** rects);
 
 // Ride summary (design 1g) with SAVE RIDE / DISCARD touch targets.
 extern const EpdRect kResumeButton;
@@ -211,12 +246,15 @@ struct MenuInfo {
     bool sdOk = false;
     int rideCount = 0;
     uint32_t sdFreeMB = 0;
-    bool hr = false, pwr = false, cad = false, radar = false;
+    bool hr = false, pwr = false, cad = false, radar = false, spd = false;
     uint8_t batteryPercent = 0;
     double rideDistanceM = 0;
     uint32_t rideElapsedS = 0;
     bool useMiles = false;
     char routeLine[40] = "no route loaded";
+    // Fixed pairing status, on the Paired Devices row's subtitle.
+    bool phonePaired = false;
+    char phoneName[32] = "";
 };
 void ui_render_menu(const MenuInfo& m, uint8_t* fb);
 
@@ -229,8 +267,36 @@ struct ListRow {
 };
 // `turnArrows` puts a maneuver arrow at the head of every row and drops the
 // right-edge marker — used by the directions list, where each row IS a turn.
+// `paged` leaves the bottom of the screen to ui_render_pager() and sets the
+// footer line just above it.
 void ui_render_list(const char* title, const ListRow* rows, int count,
-                    const char* footer, uint8_t* fb, bool turnArrows = false);
+                    const char* footer, uint8_t* fb, bool turnArrows = false,
+                    bool paged = false);
+
+// PAGER — the footer of every paged list (the workout picker and block list,
+// Navigate, Ride History) and of the SEGMENT page with several segments.
+// Four equal columns on the content column's grid (x 24..516, 14 px
+// gutters), so its middle gutter falls on the 2-column tiles' gutter:
+//   col 1 page up, col 2 page down, col 3 "first-last / total", col 4 the
+//   action button (CLOSE / REFRESH); with no action the indicator spans 3-4.
+// 2 px boxes like the tiles, 80 px tall (the touch target), 14 px above the
+// panel's bottom edge. Content above ends at kPagerTop (14 px over the
+// boxes); list pages also get a 3 px rule there, separating the last row.
+// An arrow that can't go anywhere is not drawn (its column stays blank,
+// nothing else moves) and does nothing when tapped. `first` is 0-based;
+// with total == 0 only the action button is drawn. `single` (one item per
+// page, the SEGMENT page) reads "n / N"; `rule` = false leaves the rule off
+// (tile pages, where bordered tiles already end the content).
+constexpr int kPagerTop = 852;
+constexpr int kPagerY = kPagerTop + 14;   // 866; boxes end at 946
+constexpr int kPagerH = 80;
+constexpr EpdRect kPagerUp = {24, kPagerY, 112, kPagerH};       // col 1: 24..136
+constexpr EpdRect kPagerDown = {150, kPagerY, 113, kPagerH};    // col 2: 150..263
+constexpr EpdRect kPagerAction = {403, kPagerY, 113, kPagerH};  // col 4: 403..516
+constexpr EpdRect kPagerWhere = {277, kPagerY, 112, kPagerH};   // col 3: 277..389
+constexpr EpdRect kPagerWhereWide = {277, kPagerY, 239, kPagerH};  // cols 3-4
+void ui_render_pager(int first, int count, int total, const char* action,
+                     uint8_t* fb, bool single = false, bool rule = true);
 
 // Settings editor: +/- touch targets per row, geometry exported for the
 // touch handler.
@@ -278,6 +344,15 @@ struct SettingsInfo {
     bool meshOn;     // LoRa mesh radio powered up and listening
 };
 void ui_render_settings(const SettingsInfo& si, uint8_t* fb);
+// The settings page's two-position switch, for other switch pages (MAP LAYERS).
+void ui_settings_toggle(int x, int y, int w, int h, bool on, uint8_t* fb,
+                        const char* onText = "ON", const char* offText = "OFF");
+
+// "Unpair phone?" bottom sheet (Paired Devices > phone row), the power sheet's
+// component with different words. Paired: UNPAIR (kPowerShutdown) / CANCEL (kPowerCancel). Not paired:
+// an explanation and CLOSE only (kPowerCancel). `count` > 1 only on a device
+// migrated with bonds to several phones.
+void ui_render_unpair_sheet(bool paired, const char* name, int count, uint8_t* fb);
 
 // Sub-screens run their content to here. There is no BACK strip: the capacitive
 // Home button below the glass already goes back from every one of them, so a
@@ -361,3 +436,9 @@ void ui_render_nav_banner(const char* instruction, float distanceM,
 // both apply): pause glyph, "AUTO-PAUSED", tap-to-resume hint. Static by
 // design so a paused screen stops costing panel refreshes.
 void ui_render_pause_banner(uint8_t* fb);
+
+// A text that just arrived on a private mesh channel, briefly, in the same
+// band: speech-bubble glyph, "SENDER · CHANNEL", then the message over up to
+// two lines (cut with an ellipsis past that).
+void ui_render_mesh_notice(const char* from, const char* channel,
+                           const char* text, uint8_t* fb);
