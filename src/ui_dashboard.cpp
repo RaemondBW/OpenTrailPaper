@@ -3081,7 +3081,9 @@ static void runConsoleLine(char* line) {
         } else if (sub && !strcasecmp(sub, "patch")) {
             ant_sensors::setPatchMask(what ? (uint8_t)strtoul(what, nullptr, 16) : 0);
         } else if (sub && !strcasecmp(sub, "crc")) {
-            ant_sensors::setKeepCrc(what && !strcasecmp(what, "keep"));
+            if (what && (!strcasecmp(what, "keep") || !strcasecmp(what, "off")))
+                ant_sensors::setKeepCrc(!strcasecmp(what, "keep"));
+            else Serial.println("[cmd] ant crc keep|off (default keep)");
         } else if (sub && !strcasecmp(sub, "sleep")) {
             if (what && (!strcasecmp(what, "on") || !strcasecmp(what, "off")))
                 ant_sensors::setWindowSleep(!strcasecmp(what, "on"));

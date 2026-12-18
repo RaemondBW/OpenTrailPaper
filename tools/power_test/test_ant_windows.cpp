@@ -4,6 +4,8 @@
 #include <cassert>
 #include <initializer_list>
 #include <cstdio>
+#include <cstring>
+#include "ant_espphy.h"
 #include "ant_windows.h"
 #include "ant_mac.h"
 
@@ -19,13 +21,14 @@ constexpr unsigned KIND_COUNT = 3;
 struct {
     ant_mac_t mac{};
     void* lock = nullptr;
-    struct { void* win_timer; bool win_active; } phy{};
+    ant_espphy_t phy{};
 } node;
 ant_windows::Confidence confidence[KIND_COUNT];
 uint32_t us = 0xffff1000, now = 0xfffffc00;
 bool nodeUp = true, searching = false, tapRemaining = false, pairing = false;
 bool locked = true, scanning = true, timer = true, xtal = true, armed = true;
-bool s_gateOff = false, early = false, stopFail = false, timerFail = false, macLock = false;
+#include "knobs.inc"
+bool early = false, stopFail = false, timerFail = false, macLock = false;
 int cancelUs = 1000;
 uint32_t ant_espphy_ticks() { assert(macLock); return now; }
 int64_t esp_timer_get_time() { return us; }
@@ -82,6 +85,15 @@ static void resume(unsigned delayUs = 1000) {
 
 int main() {
     using namespace ant_windows;
+    // Each switch from BLE discovery to ANT starts a new receiver. The
+    // firmware must preserve the driver's shared CRC setting every time.
+    for (int i = 0; i < 3; ++i) {
+        node.phy = {};
+        node.phy.win_keep_crc = true;
+        applyKnobs();
+        assert(node.phy.win_keep_crc);
+        assert(!node.phy.gate_off);
+    }
     windowLock = &node;
     node.phy.win_timer = &node;
     auto& hr = node.mac.ch[0];

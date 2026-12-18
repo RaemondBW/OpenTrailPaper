@@ -128,6 +128,8 @@ struct Session {
     bool mediaHandler = false;      // phone listed FEATURE_MEDIA_COMMAND_HANDLER
     bool sensorsStreaming = false;
     uint32_t lastSensorPushMs = 0;
+    int lastSensorCount = -1;
+    bool lastSensorSent = false;
     uint32_t dashVerSeen = 0;
     uint32_t workoutVerSeen = 0;
     uint32_t lastWorkoutPushMs = 0;
@@ -411,7 +413,13 @@ void sendSensorList(uint32_t req) {
         copyStr(o.address, sizeof(o.address), addr);
     }
     S.lastSensorPushMs = millis();
-    send();
+    const bool sent = send();
+    // Record changes only. A scan streams a list every two seconds.
+    if (S.sensorsStreaming && (n != S.lastSensorCount || sent != S.lastSensorSent)) {
+        diag::log("link: sensor list rows=%d queued=%d", n, sent);
+        S.lastSensorCount = n;
+        S.lastSensorSent = sent;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1717,12 +1725,15 @@ void onSensors(uint32_t req, const otp_link_SensorCommand& c) {
     case otp_link_SensorOp_SENSOR_OP_SCAN_START:
         ble_sensors::setScanAlways(true);
         ble_sensors::noteActivity();
+        diag::log("link: sensor scan start");
+        S.lastSensorCount = -1;
         S.sensorsStreaming = true;
         sendResult(req, otp_link_ResultCode_RESULT_OK);
         sendSensorList(0);
         return;
     case otp_link_SensorOp_SENSOR_OP_SCAN_STOP:
         ble_sensors::setScanAlways(false);
+        diag::log("link: sensor scan stop");
         S.sensorsStreaming = false;
         sendResult(req, otp_link_ResultCode_RESULT_OK);
         return;

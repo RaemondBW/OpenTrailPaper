@@ -121,7 +121,7 @@ void dumpEm(unsigned off, unsigned len);
 void setCsFormat(uint8_t fmt);
 void setProximity(int8_t dbm);        // pair-search RSSI gate, 0 = any
 void setCoexistChannel(uint8_t ch);   // 0 = library default (39)
-void setKeepCrc(bool keep);           // experiment: leave BLE CRC checking on
+void setKeepCrc(bool keep);           // bench override, defaults to keeping BLE CRC on
 void setGate(bool on);                // time-gate windows to ANT slots (default on)
 void setPatchMask(uint8_t m);         // experiment: which CS patches to apply
 void setMhz(uint16_t mhz);            // experiment: window frequency, 0 = ANT+ 2457

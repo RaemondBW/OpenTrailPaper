@@ -473,7 +473,10 @@ void dumpEm(unsigned off, unsigned len) {
 // stop/start; copied into the phy after every start.
 static uint8_t s_fmt = 0;
 static uint8_t s_ch = 0;
-static bool s_keepCrc = false;
+// The controller CRC bits are shared with encrypted BLE traffic. The ANT
+// receiver-test format already passes frames through for software CRC.
+// Preserve esp32-ant's coexist default on every discovery restart.
+static bool s_keepCrc = true;
 // Older esp32-ant versions retune every window and lack the gate controls.
 #ifdef ANT_ESPPHY_COEXIST_LEAD_US
 static std::atomic<bool> s_gateOff{false};
@@ -1043,7 +1046,7 @@ void printReport() {
         Serial.printf("ble=%lu gate %s ", (unsigned long)r->win_ble, r->gate_off ? "OFF" : "on");
 #endif
         Serial.printf("crc %s patch=0x%02x\n",
-                      r->win_keep_crc ? "kept ON (knob)" : "off per window", r->patch_mask);
+                      r->win_keep_crc ? "kept ON" : "off per window (override)", r->patch_mask);
         Serial.printf("  phy: scan rx isr=%lu last cntl|stat=%08lx hdr=%08lx\n",
                       (unsigned long)r->scan_rx_isr_calls, (unsigned long)r->scan_rx_isr_stat,
                       (unsigned long)r->scan_rx_isr_hdr);

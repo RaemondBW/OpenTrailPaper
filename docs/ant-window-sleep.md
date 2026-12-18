@@ -12,6 +12,16 @@ A missed slot doubles the tracking tolerance up to a quarter period. Three conse
 
 The build applies the retry timing fix and a longer idle task wait to private build copies of esp32-ant. The sibling checkout remains untouched. Run `python3 tools/power_test/ant_windows.py` to exercise its virtual radio suite and the firmware's timing and fault handling. The optional argument is the esp32-ant checkout path.
 
+## Checking phone connectivity during discovery
+
+Keep Bluetooth CRC checking enabled across ANT+ windows. The receiver-test format delivers ANT+ frames for software validation with this setting. Disabling CRC changes a controller register shared with the phone link. The console command `ant crc keep` restores the normal setting after an explicit bench override.
+
+Open Sensors in the companion app with a sensor awake. Leave the list open for at least a minute, then stop and restart discovery. Avoid using `scan on` or `scan off` during this test because these commands change the same scan flag as the app.
+
+- Check `bleinterval` for a stable `phone_id` and `hello=1` on the current app protocol. A bonded phone can remain connected without an active app session.
+- Check for `link: sensor scan start` and `link: sensor list` when the row count or send status changes. A queued list still needs confirmation on the phone.
+- During discovery the radio alternates between Bluetooth and ANT+ every five seconds. Check `ant` for `crc kept ON` during an ANT+ turn and increasing frame counts. Use `sensors` to distinguish real device IDs from proximity search actions.
+
 ## On-device comparison
 
 1. With the same active sensors, use `ant sleep off` for continuous scanning, then `ant sleep on` for scheduled scanning. This setting lasts until reboot and defaults to on. Use `ant` to check status. The test requires the connected-sensor sleep profile and the retained crystal.

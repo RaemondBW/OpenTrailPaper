@@ -23,6 +23,8 @@ with tempfile.TemporaryDirectory() as temp:
         src.write_text(result)
     subprocess.run(['make', '-C', str(dest / 'test/host'), 'test'], check=True)
     source = (ROOT / 'src/ant_sensors.cpp').read_text()
+    knobs = source[source.index('static uint8_t s_fmt ='):source.index('void setProximity(')]
+    (dest / 'knobs.inc').write_text(knobs)
     start = source.index('static esp_pm_lock_handle_t windowLock')
     (dest / 'controller.inc').write_text(source[start:source.index('void setRadio(bool on)', start)])
     binary = dest / 'test-windows'

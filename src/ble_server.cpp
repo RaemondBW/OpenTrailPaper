@@ -1163,6 +1163,11 @@ void servicePhoneInterval() {
         if (report) diag::log("ble interval state: no phone connected");
         return;
     }
+    if (report)
+        diag::log("ble app: hello=%d legacy_scan=%d internal=%u largest=%u",
+                  phone_link::active(), sensorsStreaming,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     NimBLEServer* srv = NimBLEDevice::getServer();
     if (!srv || !srv->getConnectedCount()) return;
     NimBLEConnInfo info = srv->getPeerInfo(0);

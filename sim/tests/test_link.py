@@ -93,6 +93,23 @@ def pair_sensor(link, addr):
     assert any(s.address == addr and s.paired for s in r.sensor_list.sensors), r
 
 
+def test_restarting_discovery_streams_both_radios_without_pairing(device, link):
+    """Search actions alone are insufficient. Require a fresh device ID in
+    each scan alongside the Bluetooth strap, including a later update."""
+    ble = device.sensor("hr", bpm=120)
+    for number in (26945, 26946):
+        device.cmd("ant_hr", number=number)
+        link.expect_result(sensors=pb.SensorCommand(op=pb.SENSOR_OP_SCAN_START))
+        expected = {ble, "ant:120:%d" % number}
+        for _ in range(2):
+            rows = link.wait_push("sensor_list", lambda l: expected <= {s.address for s in l.sensors},
+                                  timeout=10)
+            assert not any(s.paired or s.connected for s in rows.sensors)
+        link.expect_result(sensors=pb.SensorCommand(op=pb.SENSOR_OP_SCAN_STOP))
+        device.wait_status(lambda s: not s["ble"]["scanning"], timeout=10)
+        assert device.status()["phone_connected"]
+
+
 def test_pairing_an_unseen_sensor_does_nothing(device, link):
     addr = device.sensor("hr", bpm=120, advertising=False)
     r = link.request(sensors=pb.SensorCommand(op=pb.SENSOR_OP_PAIR, address=addr))
