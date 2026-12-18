@@ -133,6 +133,7 @@ Asynchronous events (log lines, when subscribed) come as `{"event":…}`.
 | `gps` | `lat`, `lon`, `alt`, `speed_kmh`, `course`, `fix`, `sats`, `time` (no fix: still report UTC; default true); or `track` [[lat,lon],…] with `speed_kmh` | sets what the GPS module reports |
 | `gps_silent` | `on` | the GPS module goes quiet (sends and hears nothing) until `on: false` |
 | `sensor` | `kind` (`hr`, `power`, `csc`, `speed`, `cadence`, `radar`), `addr`, `name`, `make`, `model`, `advertising`, `rssi`, values (`bpm`, `watts`, `cadence`, `speed_kmh`, `targets`), `sending`, `drop`; see [Virtual sensors](#virtual-sensors) | adds or updates a virtual BLE sensor |
+| `ant_hr` | `number` (1–65535, or 0 to remove) | advertises one ANT+ heart rate strap during list scans for discovery tests only |
 | `sensor_remove` | `addr` | the sensor goes away (out of range) |
 | `sensor_state` | — | what the firmware made of its sensors: `state` (RideState's sensor values, their ages, the speed source, the radar tracks) and `links` (per kind: paired address(es), live address, name, connected) |
 | `media_state` | — | the now-playing store the MUSIC page draws: track, playing, `position_ms`, `duration_s`, `rate`, `ams` (AMS running), `ams_live`, album art `art_w`/`art_h`, `art_hash` (FNV-1a of the panel tones, -1 none) and `art_tones` (pixels per tone, black → white) |

@@ -32,6 +32,11 @@ struct BikeSensor: Identifiable, Equatable {
     var rssi: Int
     var id: String { addr }
 
+    // Firmware uses ant:pair:<kind> for a search action, ant:<type>:<number>
+    // for a discovery, and ant:<kind> for a saved sensor.
+    var isANT: Bool { addr.hasPrefix("ant:") }
+    var isPairAction: Bool { addr.hasPrefix("ant:pair:") }
+
     // Bits match the firmware's ble_sensors::Kind. Cadence (4) and Speed (16)
     // share one BLE service: a device the head unit has not connected to yet
     // carries both ("speed & cadence" — it can't tell which until it reads the
@@ -436,7 +441,13 @@ final class BLEManager: NSObject, ObservableObject {
 
     // Cycling sensors known to the head unit (managed from the app)
     @Published var sensors: [BikeSensor] = []
-    @Published var scanningSensors = false
+    @Published private(set) var scanningSensors = false
+    @Published private(set) var sensorScanIssue: String?
+    // Keep the rider's intent across backgrounding and reconnects. Only Stop
+    // and leaving the sheet should cancel the next foreground scan.
+    private var sensorScanRequested = false
+    private var sensorScanTimer: Timer?
+    private var sensorScanRetried = false
     private var sensorsChar: CBCharacteristic?
     private var sensorsBuilding: [BikeSensor] = []
 
@@ -1152,7 +1163,7 @@ final class BLEManager: NSObject, ObservableObject {
                            object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.appActive = false
-                    if self?.scanningSensors == true { self?.stopSensorScan() }
+                    self?.pauseSensorScan()
                     self?.reconcileLocation()
                     self?.updateLiveTopics()
                 }
@@ -1161,6 +1172,7 @@ final class BLEManager: NSObject, ObservableObject {
                            object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.appActive = true
+                    self?.resumeSensorScan()
                     self?.reconcileLocation()
                     self?.updateLiveTopics()
                     self?.reconnectIfStalled()
@@ -2300,6 +2312,7 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     private func applySensorList(_ l: LinkSensorList) {
+        sensorListReceived()
         sensors = l.sensors.compactMap { s -> BikeSensor? in
             guard !s.address.isEmpty else { return nil }
             return BikeSensor(addr: s.address, name: s.name.isEmpty ? s.address : s.name,
@@ -2313,12 +2326,59 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     func startSensorScan() {
-        guard appActive else { return }
-        if link.ready { scanningSensors = true; sensorCommand(.scanStart); return }
-        guard let c = sensorsChar, let p = peripheral else { return }
-        scanningSensors = true
-        p.writeValue(Data([0x01]), for: c, type: .withResponse)
+        sensorScanRequested = true
+        sensorScanIssue = nil
+        resumeSensorScan()
     }
+
+    private func resumeSensorScan() {
+        guard sensorScanRequested, appActive, !scanningSensors, state == .connected else { return }
+        sensorScanRetried = false
+        sendScanStart()
+    }
+
+    private func sendScanStart() {
+        if link.ready {
+            guard link.has(.sensors) else {
+                sensorScanIssue = "This firmware does not support sensor scans."
+                return
+            }
+            sensorCommand(.scanStart)
+        } else if legacyActive, let c = sensorsChar, c.isNotifying, let p = peripheral {
+            p.writeValue(Data([0x01]), for: c, type: .withResponse)
+        } else {
+            clearSensorStream()  // Resume when legacy notifications or the link are ready.
+            return
+        }
+        sensorScanIssue = nil
+        scanningSensors = true
+        watchSensorStream()
+    }
+
+    private func sensorListReceived() {
+        guard scanningSensors else { return }
+        sensorScanRetried = false
+        watchSensorStream()
+    }
+
+    // Even an empty scan streams a list every two seconds. Retry a lost
+    // start once, then stop instead of leaving a misleading spinner up.
+    private func watchSensorStream() {
+        sensorScanTimer?.invalidate()
+        sensorScanTimer = Timer.scheduledTimer(withTimeInterval: 7, repeats: false) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, self.sensorScanTimer === timer, self.scanningSensors else { return }
+                if self.sensorScanRetried {
+                    self.stopSensorScan()
+                    self.sensorScanIssue = "No sensor list received. Check the connection and tap Scan to retry."
+                } else {
+                    self.sensorScanRetried = true
+                    self.sendScanStart()
+                }
+            }
+        }
+    }
+
     // One snapshot of the device's sensors + status, without starting a scan.
     func refreshSensors() {
         if link.ready { sensorCommand(.list); return }
@@ -2331,11 +2391,26 @@ final class BLEManager: NSObject, ObservableObject {
         sensors.first { $0.connected && $0.kindsMask & bit != 0 }
     }
     func stopSensorScan() {
-        if link.ready { scanningSensors = false; sensorCommand(.scanStop); return }
-        guard let c = sensorsChar, let p = peripheral else { return }
-        scanningSensors = false
-        p.writeValue(Data([0x02]), for: c, type: .withResponse)
+        sensorScanRequested = false
+        sensorScanIssue = nil
+        pauseSensorScan()
     }
+
+    private func pauseSensorScan() {
+        guard scanningSensors else { return }
+        clearSensorStream()
+        if link.ready { sensorCommand(.scanStop); return }
+        if let c = sensorsChar, let p = peripheral {
+            p.writeValue(Data([0x02]), for: c, type: .withResponse)
+        }
+    }
+
+    private func clearSensorStream() {
+        sensorScanTimer?.invalidate()
+        sensorScanTimer = nil
+        scanningSensors = false
+    }
+
     func pairSensor(_ addr: String) {
         if link.ready { sensorCommand(.pair, addr); return }
         guard let c = sensorsChar, let p = peripheral else { return }
@@ -2881,6 +2956,7 @@ final class BLEManager: NSObject, ObservableObject {
                 addr: addr, name: name.isEmpty ? addr : name, kindsMask: mask,
                 connected: flags & 1 != 0, paired: flags & 2 != 0, rssi: rssi))
         case 0x12:                      // list end — publish
+            sensorListReceived()
             sensors = sensorsBuilding.sorted {
                 if $0.connected != $1.connected { return $0.connected }
                 if $0.paired != $1.paired { return $0.paired }
@@ -4709,7 +4785,7 @@ extension BLEManager: RadioEvents {
         }
         deviceRoutes = []; loadingRoutes = false
         lastUploadProgress = nil; routeSent = false; routeReceived = false
-        sensors = []; scanningSensors = false
+        sensors = []; clearSensorStream()
     }
 }
 
@@ -4721,6 +4797,7 @@ extension BLEManager: CBPeripheralDelegate {
         linkSecuring = false
         barrenConnects = 0
         state = .connected
+        if legacyActive && !link.ready { resumeSensorScan() }
         rememberPairedDevice()
         // The workout list/status asked for when notifications came up can be
         // refused (the characteristic is WRITE_ENC) if that raced the link's
@@ -4886,7 +4963,10 @@ extension BLEManager: CBPeripheralDelegate {
         }
         liveTopicsSent = [.ride]   // the device's default after Hello
         updateLiveTopics()
-        refreshSensors()
+        // A new Hello also clears the board's streaming subscription.
+        clearSensorStream()
+        if sensorScanRequested && appActive { resumeSensorScan() }
+        else { refreshSensors() }
         if link.has(.mesh) { refreshMesh() }
         if link.has(.workouts) { listWorkoutsLink() }
         // The cached tile list is one global key, not per device or card:
@@ -4950,8 +5030,9 @@ extension BLEManager: CBPeripheralDelegate {
             }
             noteAuthError(error)
             if ch.uuid == BikeUUID.ota { queryDeviceFirmware() }
-            if ch.uuid == BikeUUID.sensors, let p = peripheral {
-                p.writeValue(Data([0x05]), for: ch, type: .withResponse)   // one snapshot
+            if ch.uuid == BikeUUID.sensors, ch.isNotifying, !link.ready {
+                resumeSensorScan()
+                if !scanningSensors { refreshSensors() }
             }
             // Same reason as the OTA version query: the device answers by
             // notification, so asking before notifications are on throws the

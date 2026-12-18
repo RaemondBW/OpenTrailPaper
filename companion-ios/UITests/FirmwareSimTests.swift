@@ -801,6 +801,41 @@ final class FirmwareSimTests: XCTestCase {
 
     // MARK: 40. sensors (the Sensors sheet drives the device's BLE central)
 
+    func test41_SensorScanResumesUntilStopped() throws {
+        launchConnected()
+        app.buttons["Settings"].firstMatch.tap()
+        let open = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Sensors'")).firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        open.tap()
+        // The firmware only emits ant:pair rows while a scan is active.
+        // Waiting for the banner checks the response, not just the spinner.
+        let banner = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'Bluetooth and ANT+'")).firstMatch
+        XCTAssertTrue(banner.waitForExistence(timeout: 12))
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 2)
+        app.activate()
+        XCTAssertTrue(app.buttons["Stop"].firstMatch.waitForExistence(timeout: 10))
+        try SimControl.call(["cmd": "ble_drop", "reason": 8])
+        XCTAssertNotNil(SimControl.waitStatus(timeout: 10) { !SimControl.phoneConnected($0) })
+        XCTAssertNotNil(SimControl.waitStatus(timeout: 30) { SimControl.phoneConnected($0) })
+        XCTAssertTrue(banner.waitForExistence(timeout: 15))
+        // A fresh discovery after reconnect must arrive without tapping Scan.
+        try SimControl.call(["cmd": "ant_hr", "number": 26945])
+        XCTAssertTrue(app.staticTexts["ANT+ HR 26945"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["ANT+ · Heart rate · -71 dBm"].exists)
+        try SimControl.call(["cmd": "ant_hr", "number": 0])
+        let addr = "c0:ff:ee:00:41:01"
+        try SimControl.call(["cmd": "sensor", "kind": "hr", "addr": addr, "bpm": 136, "name": "HRM-Sim41"])
+        XCTAssertTrue(app.staticTexts["HRM-Sim41"].waitForExistence(timeout: 15))
+        app.buttons["Stop"].firstMatch.tap()
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 2)
+        app.activate()
+        XCTAssertTrue(app.buttons["Scan"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(banner.exists)
+        try SimControl.call(["cmd": "sensor_remove", "addr": addr])
+    }
+
     /// Settings → Sensors: the sheet's scan lists a strap the device can hear
     /// (the sim's virtual one, sim/PROTOCOL.md `sensor`); Connect pairs it and
     /// the device's heart rate becomes the strap's; Forget drops it, and the
